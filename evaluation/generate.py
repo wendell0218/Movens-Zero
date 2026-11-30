@@ -13,6 +13,7 @@ from common import load_reference, sha256, write_json
 from video_motion import motion36_to_qpos, sample_motion36
 from movens_zero.config import load_config
 from movens_zero.conditioning import DEFAULT_PROMPTS, TEXT_PROMPT_FORMAT, build_prompt
+from movens_zero.jerk import CONFIGURATION as JERK_CONFIGURATION, postprocess_qpos
 from movens_zero.normalization import MotionNormalizer, load_initial_pose
 from movens_zero.rollout_root40 import generate_root40_motion
 
@@ -77,7 +78,8 @@ protocol = dict(benchmark="Movens-Intent", track=args.track, samples=count,
     seed=0, cfg_scale=args.cfg_scale, cfg_interval=list(args.cfg_interval),
     steps=args.num_inference_steps, native_fps=50, output_fps=30,
     auto_zoom=bool(args.auto_zoom) if args.track == "video" else None,
-    smoothing="none", gt_state_each_chunk=False,
+    smoothing="optimize_jerk_default", gt_state_each_chunk=False,
+    smoothing_configuration_sha256=__import__("hashlib").sha256(json.dumps(JERK_CONFIGURATION, sort_keys=True).encode()).hexdigest(),
     first_chunk="one_frame_initial_pose_prefix",
     temporal_protocol="include initial frame",
     ground_alignment="none_world_coordinates" if args.track == "video" else "sequence_constant_min_robot_collision_distance")
@@ -135,7 +137,7 @@ if not args.pack_only:
                 initials[index], native_frames, args.num_inference_steps, args.device, video_decoder=video_decoder)
         history = np.concatenate([initials[index:index + 1], future])
         sampled = sample_motion36(history, source_fps=50, sample_times=(np.arange(length) + offset) / 30)
-        qpos = motion36_to_qpos(sampled).astype(np.float32)
+        qpos, _ = postprocess_qpos(motion36_to_qpos(sampled).astype(np.float32), fps=30.)
         shift = 0.0
         if ground is not None:
             lowest = np.inf
