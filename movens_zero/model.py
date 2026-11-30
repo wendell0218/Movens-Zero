@@ -55,13 +55,13 @@ def _validate_rtc(
             f"{execution_horizon} and {action_horizon}"
         )
     overlap = action_horizon - execution_horizon
-    if delay != overlap:
-        raise ValueError(f"RTC delay must be {overlap}, got {delay}")
+    if not 0 < delay <= overlap:
+        raise ValueError(f"RTC delay must be between 1 and {overlap}, got {delay}")
     if overlap >= max_delay:
         raise ValueError(
             f"RTC overlap must be smaller than max delay, got {overlap} and {max_delay}"
         )
-    return overlap
+    return delay
 
 
 class _TimeEmbedding(nn.Module):

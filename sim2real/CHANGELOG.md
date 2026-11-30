@@ -1,5 +1,9 @@
 # Deployment Changes
 
+## 2026-11-30
+
+- Start each task from a one-frame clean RTC prefix that holds the robot's current pose, so the first chunk begins exactly at that pose; later chunks are unchanged.
+
 ## 2026-10-26
 
 - Rename the public deployment directory to `sim2real`.

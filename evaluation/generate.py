@@ -78,6 +78,7 @@ protocol = dict(benchmark="Movens-Intent", track=args.track, samples=count,
     steps=args.num_inference_steps, native_fps=50, output_fps=30,
     auto_zoom=bool(args.auto_zoom) if args.track == "video" else None,
     smoothing="none", gt_state_each_chunk=False,
+    first_chunk="one_frame_initial_pose_prefix",
     temporal_protocol="include initial frame",
     ground_alignment="none_world_coordinates" if args.track == "video" else "sequence_constant_min_robot_collision_distance")
 if args.dry_run:

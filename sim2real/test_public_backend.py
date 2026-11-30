@@ -20,9 +20,9 @@ class BackendTests(unittest.TestCase):
         raw = build_root40_action(future, initial, choose_heading_anchor(initial), contact_protocol="isaac_leg_delta_v2")
         received_prefix = []
         class Model:
-            def predict_action(self, **kwargs):
-                return torch.from_numpy(normalizer.normalize_action(raw)[None])
-            def predict_action_rtc(self, previous_actions, **kwargs):
+            def predict_action_rtc(self, previous_actions, inference_delay, **kwargs):
+                if inference_delay == 1:
+                    return torch.from_numpy(normalizer.normalize_action(raw)[None])
                 received_prefix.append(previous_actions.numpy().copy())
                 return previous_actions
         policy = Root40Policy.__new__(Root40Policy)
@@ -36,6 +36,26 @@ class BackendTests(unittest.TestCase):
         second, _ = policy.infer(observed, "text", "Walk forward.", None, 20, 300, previous)
         self.assertTrue(np.any(np.abs(received_prefix[0][0, :10]) > 1))
         np.testing.assert_allclose(second[:10], first[20:], atol=1e-5)
+
+    def test_first_chunk_starts_from_the_current_pose(self):
+        initial = np.zeros((1, 36), dtype=np.float32)
+        initial[0, 31:33] = (0.78, 1)
+        initial[0, :29] = np.linspace(-0.3, 0.3, 29)
+        normalizer = MotionNormalizer.from_file(PROJECT / "assets/normalization.json")
+        delays = []
+        class Model:
+            def predict_action_rtc(self, previous_actions, inference_delay, max_delay, **kwargs):
+                delays.append(inference_delay)
+                return previous_actions
+        policy = Root40Policy.__new__(Root40Policy)
+        policy.torch, policy.device = torch, torch.device("cpu")
+        policy.config = load_config(PROJECT / "configs/inference.json")
+        policy.contact = "isaac_leg_delta_v2"
+        policy.normalizer, policy.model, policy.video_cache = normalizer, Model(), {}
+        first, previous = policy.infer(initial[0], "text", "Walk forward.", None, 0, 300)
+        policy.infer(first[19], "text", "Walk forward.", None, 20, 300, previous)
+        self.assertEqual(delays, [1, 10])
+        np.testing.assert_allclose(first[0, :32], initial[0, :32], atol=1e-4)
 
 
 if __name__ == "__main__":

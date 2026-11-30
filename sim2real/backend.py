@@ -78,7 +78,7 @@ class Root40Policy:
     def infer(self, state, mode, prompt, media, frame, target, previous=None, seed=0):
         from movens_zero.media import decode_video_segment, sound_segment
         from movens_zero.progress import build_future_progress
-        from movens_zero.root40 import (choose_heading_anchor, build_root40_state,
+        from movens_zero.root40 import (choose_heading_anchor, build_root40_action, build_root40_state,
             recover_motion_abs_from_root40_action, reencode_root40_prefix)
 
         if mode == "text" and not prompt.strip():
@@ -116,14 +116,14 @@ class Root40Policy:
             arguments["video"] = self.video_cache[frame]
         with torch.inference_mode():
             if previous is None:
-                predicted = self.model.predict_action(**arguments)
+                prefix = build_root40_action(current, current, anchor, contact_protocol=self.contact)
             else:
                 prefix = reencode_root40_prefix(previous["raw"], previous["current"], previous["anchor"],
                     current, anchor, start_index=20, length=10, contact_protocol=self.contact)
-                normalized = np.zeros((1, 30, 40), dtype=np.float32)
-                normalized[0, :10] = self.normalizer.normalize_action(prefix)
-                predicted = self.model.predict_action_rtc(**arguments,
-                    previous_actions=torch.from_numpy(normalized).to(self.device), inference_delay=10, max_delay=11)
+            normalized = np.zeros((1, 30, 40), dtype=np.float32)
+            normalized[0, :len(prefix)] = self.normalizer.normalize_action(prefix)
+            predicted = self.model.predict_action_rtc(**arguments,
+                previous_actions=torch.from_numpy(normalized).to(self.device), inference_delay=len(prefix), max_delay=11)
         normalized = predicted.detach().float().cpu().numpy().reshape(30, 40)
         raw = self.normalizer.denormalize_action(normalized)
         absolute = recover_motion_abs_from_root40_action(raw, current, anchor)
