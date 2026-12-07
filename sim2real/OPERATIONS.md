@@ -48,6 +48,10 @@ complete recording; music uses a moving 0.6-second window. Video uses 8 fps,
 is included in the actual inference deadline. Uploaded media is SHA-256 checked; at most eight media items are cached
 until server restart.
 
+Live camera input sends each new five-frame clip once; the server keeps the last eight clips of the session and uses the
+clip acknowledged with each chunk. Camera mode publishes latest-only (conflated) controller packets and pads each packet
+with its final pose up to the 46-frame controller lookahead.
+
 Publication deadlines follow a fixed monotonic clock, avoiding accumulated drift
 from a single delayed send. Lateness above 180 ms stops the segment instead of
 fast-forwarding it. Stale-state, joint-bound, first-frame jump, quaternion, and

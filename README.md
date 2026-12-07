@@ -23,7 +23,32 @@
 
 </div>
 
-Movens-Zero generates Unitree G1 whole-body motion from text, music, speech, and video.
+Movens-Zero generates Unitree G1 whole-body motion from text, music, speech, and video. It also supports **real-time video teleoperation**: the robot follows a person filmed by a webcam, with each motion chunk generated from the latest camera frames. The **latency is about 600 ms**, depending on network conditions. See the [setup and operation instructions](https://github.com/wendell0218/Movens-Zero/tree/main/sim2real#6-real-time-video-teleoperation).
+
+<div align="center">
+<table>
+<tr>
+<td align="center" width="33%"><b>Bowing</b></td>
+<td align="center" width="33%"><b>Arms-Up Salute</b></td>
+<td align="center" width="33%"><b>Jump</b></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="assets/teleop/bowing.gif" width="100%" alt="Live bowing imitation"></td>
+<td align="center" width="33%"><img src="assets/teleop/arms_up.gif" width="100%" alt="Live arms-up salute"></td>
+<td align="center" width="33%"><img src="assets/teleop/jump.gif" width="100%" alt="Live jump"></td>
+</tr>
+<tr>
+<td align="center" width="33%"><b>Wave and Squat</b></td>
+<td align="center" width="33%"><b>Turns and Reaches</b></td>
+<td align="center" width="33%"><b>Turn and Walk</b></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="assets/teleop/wave_squat.gif" width="100%" alt="Live wave and squat"></td>
+<td align="center" width="33%"><img src="assets/teleop/turn_reach.gif" width="100%" alt="Live turns and reaches"></td>
+<td align="center" width="33%"><img src="assets/teleop/turn_walk.gif" width="100%" alt="Live turn and walk"></td>
+</tr>
+</table>
+</div>
 
 ## TODO
 

@@ -1,13 +1,16 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--modality", choices=("text", "music", "speech", "video"))
+    p.add_argument(
+        "--modality", choices=("text", "music", "speech", "video", "camera")
+    )
     p.add_argument("--text", default="")
     for mode in ("music", "speech", "video"):
         p.add_argument("--" + mode, type=Path)
@@ -37,13 +40,15 @@ def main():
     if args.modality == "text" and (not args.text.strip()):
         p.error("--text is required for text tasks")
     if args.seconds is not None and (
-        args.seconds <= 0 or args.modality not in ("text", "speech")
+        args.seconds <= 0 or args.modality not in ("text", "speech", "camera")
     ):
         p.error(
-            "--seconds must be positive and applies only to text/speech; music/video follow the file"
+            "--seconds must be positive and applies only to text/speech/camera; music/video follow the file"
         )
     media = getattr(args, args.modality, None) if args.modality != "text" else None
-    if args.modality != "text" and (media is None or not media.is_file()):
+    if args.modality not in ("text", "camera") and (
+        media is None or not media.is_file()
+    ):
         p.error("Selected modality requires an existing local media file")
     for mode in ("music", "speech", "video"):
         if getattr(args, mode) is not None and mode != args.modality:
@@ -51,7 +56,9 @@ def main():
     import numpy, pandas, websocket, zmq
     from controller import wait_movens_server
 
-    mode = dict(video="video_clip", speech="audio").get(args.modality, args.modality)
+    mode = dict(
+        video="video_clip", speech="audio", camera="remote_camera_stream"
+    ).get(args.modality, args.modality)
     if args.dry_run:
         from probe import run_probe
 
@@ -76,6 +83,9 @@ def main():
         for name in required:
             if not (wbc / name).is_file():
                 raise FileNotFoundError(wbc / name)
+        ffmpeg = os.environ.get("MOVENS_FFMPEG_BIN") or "ffmpeg"
+        if args.modality == "camera" and shutil.which(ffmpeg) is None:
+            raise FileNotFoundError(ffmpeg)
         print("CLIENT_PREFLIGHT_OK: no DDS initialization, no WBC, no motor commands")
         return 0
     cmd = [
@@ -99,7 +109,7 @@ def main():
         "--wbc-zmq-connect-host",
         "127.0.0.1",
         "--wbc-zmq-mode",
-        "queue",
+        "latest" if args.modality == "camera" else "queue",
         "--log-dir",
         "/tmp/movens_real_logs",
     ]
@@ -111,6 +121,15 @@ def main():
         cmd += ["--inference-video-path", str(media.resolve()), "--inline-video-bytes"]
     elif args.modality in ("music", "speech"):
         cmd += ["--audio-path", str(media.resolve()), "--inline-audio-bytes"]
+    elif args.modality == "camera":
+        cmd += [
+            "--max-seconds",
+            str(args.seconds or 10.0),
+            "--remote-camera-host",
+            "127.0.0.1",
+            "--remote-camera-warmup-timeout",
+            "120",
+        ]
     os.execv(sys.executable, cmd)
 
 

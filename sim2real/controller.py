@@ -14,6 +14,7 @@ import threading
 import time
 import tty
 import urllib.request
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,11 @@ import websocket
 CTRL_HZ = 50
 PROMPT = ""
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+CAMERA_START_DELAY_SECONDS = 3.0
+
+
+class PlannerStandRequested(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -273,17 +279,40 @@ def start_process(
 
 
 def stop_process(
-    name: str, process: subprocess.Popen | None, timeout: float = 8.0
+    name: str,
+    process: subprocess.Popen | None,
+    timeout: float = 8.0,
+    *,
+    on_wait: Callable[[], object] | None = None,
 ) -> None:
     if process is None or process.poll() is not None:
         return
     print(f"[client] stopping {name}", flush=True)
+
+    def wait_for_exit(seconds: float) -> None:
+        if on_wait is None:
+            process.wait(timeout=seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while process.poll() is None:
+            on_wait()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, seconds)
+            try:
+                process.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+
     try:
         os.killpg(os.getpgid(process.pid), signal.SIGINT)
-        process.wait(timeout=timeout)
+        wait_for_exit(timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        process.wait(timeout=5.0)
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        wait_for_exit(5.0)
     except ProcessLookupError:
         pass
 
@@ -617,9 +646,13 @@ def wait_log_pattern_since(
     patterns: list[str],
     timeout: float,
     start_offset: int,
+    *,
+    on_wait: Callable[[], object] | None = None,
 ) -> str:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if on_wait is not None:
+            on_wait()
         if process.poll() is not None:
             raise RuntimeError(
                 f"{name} exited during recovery with code {process.poll()}"
@@ -639,7 +672,11 @@ def wait_log_pattern_since(
 
 
 def handoff_wbc_to_planner(
-    process: subprocess.Popen | None, log_path: Path, timeout: float
+    process: subprocess.Popen | None,
+    log_path: Path,
+    timeout: float,
+    *,
+    on_wait: Callable[[], object] | None = None,
 ) -> None:
     if process is None or process.poll() is not None:
         raise RuntimeError("WBC is not running; cannot return control to WBC planner")
@@ -653,6 +690,7 @@ def handoff_wbc_to_planner(
         ["Reference motion name: planner_motion"],
         timeout,
         start_offset,
+        on_wait=on_wait,
     )
     print(f"[client] WBC planner takeover confirmed: {marker}", flush=True)
 
@@ -662,9 +700,13 @@ def wait_file(
     timeout: float,
     process: subprocess.Popen | None = None,
     name: str = "process",
+    *,
+    on_wait: Callable[[], object] | None = None,
 ) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if on_wait is not None:
+            on_wait()
         if process is not None and process.poll() is not None:
             raise RuntimeError(f"{name} exited early with code {process.poll()}")
         if path.exists():
@@ -773,6 +815,7 @@ def main() -> int:
         raise ValueError("live-state and first-pose timeouts must be positive")
     if args.tail_padding_frames < 0 or args.tail_padding_hold_seconds < 0.0:
         raise ValueError("tail-padding frames/hold seconds must be non-negative")
+    camera_bridge_env = None
     if args.visual_input_mode == "remote_camera_stream":
         if args.camera_width <= 0 or args.camera_height <= 0:
             raise ValueError("remote camera width/height must be positive")
@@ -780,10 +823,14 @@ def main() -> int:
             raise ValueError("remote camera port must be in 1..65535")
         if args.remote_camera_warmup_timeout <= 0.0:
             raise ValueError("remote camera warmup timeout must be positive")
-    if args.visual_input_mode == "remote_camera_stream":
-        raise ValueError(
-            "This release supports text/music/speech/video file inputs only"
-        )
+        ffmpeg_path = shutil.which(os.environ.get("MOVENS_FFMPEG_BIN") or "ffmpeg")
+        if ffmpeg_path is None:
+            raise FileNotFoundError(
+                "remote_camera_stream requires FFmpeg; set MOVENS_FFMPEG_BIN"
+            )
+        camera_bridge_env = os.environ.copy()
+        camera_bridge_env["MOVENS_FFMPEG_BIN"] = os.path.abspath(ffmpeg_path)
+        camera_bridge_env["PREWARM_VIDEO_CACHE"] = "0"
     print("[Movens] Deployment initializes now; press s to start standing.", flush=True)
     video_entries = [] if args.interactive_task_menu else build_input_entries(args)
     video_index = 0
@@ -965,7 +1012,10 @@ def main() -> int:
                 bridge_args.append("--inline-video-bytes")
             if args.visual_input_mode in {"music", "audio"} and args.inline_audio_bytes:
                 bridge_args.append("--inline-audio-bytes")
-            if int(args.prewarm_video_cache) > 0:
+            if (
+                int(args.prewarm_video_cache) > 0
+                and args.visual_input_mode != "remote_camera_stream"
+            ):
                 bridge_args.extend(
                     [
                         "--prewarm-video-cache",
@@ -980,7 +1030,14 @@ def main() -> int:
             if args.motion_plan_json:
                 bridge_args.extend(["--motion-plan-json", args.motion_plan_json])
             bridge_cmd = " ".join((shlex.quote(part) for part in bridge_args))
-            process = start_process("bridge", bridge_cmd, repo_root, log_dir)
+            bridge_env = (
+                camera_bridge_env
+                if args.visual_input_mode == "remote_camera_stream"
+                else None
+            )
+            process = start_process(
+                "bridge", bridge_cmd, repo_root, log_dir, env=bridge_env
+            )
             ready_timeout = max(
                 30.0,
                 float(args.prewarm_timeout) + 30.0,
@@ -1000,12 +1057,14 @@ def main() -> int:
             return process
 
         prepared_video_index: int | None = None
+        camera_start_at: float | None = None
 
-        def stop_prepared_bridge() -> None:
-            nonlocal bridge_process, prepared_video_index
+        def stop_prepared_bridge(on_wait: Callable[[], object] | None = None) -> None:
+            nonlocal bridge_process, prepared_video_index, camera_start_at
+            camera_start_at = None
             if bridge_process is not None and bridge_process.poll() is None:
                 write_flag(stop_flag, str(time.time()))
-                stop_process("bridge", bridge_process)
+                stop_process("bridge", bridge_process, on_wait=on_wait)
             bridge_process = None
             prepared_video_index = None
             clean_paths([start_flag, stop_flag, bridge_ready_flag, first_pose_flag])
@@ -1031,7 +1090,11 @@ def main() -> int:
         print("[client] ready")
         key_help = "n/N=next video, " if args.visual_input_mode == "video_clip" else ""
         print(
-            f"[client] keys: s=start WBC planner, ENTER=action/ZMQ mode, {key_help}]=run Movens motion, !=planner, o=stop"
+            f"[client] keys: s=start WBC planner, ENTER=prepare motion / return to stand, {key_help}]=run Movens motion, !=return to stand, o=emergency stop"
+        )
+        print(
+            "[client] Stop normally with ENTER or !. o / Ctrl+C is an emergency damping stop and the robot goes limp; after standing, s walks backward.",
+            flush=True,
         )
         from terminal_ui import TaskMenu, TaskInput, KeyReader
         import copy
@@ -1040,6 +1103,7 @@ def main() -> int:
         menu = TaskMenu(seconds=args.max_seconds if args.max_seconds > 0 else 6.0)
         if task_selected:
             print_input_selection(args, video_entries, video_index)
+        if task_selected and args.visual_input_mode != "remote_camera_stream":
             mode = dict(video_clip="video", audio="speech").get(
                 args.visual_input_mode, args.visual_input_mode
             )
@@ -1047,7 +1111,7 @@ def main() -> int:
                 args.prompt if mode == "text" else str(video_entries[video_index].path)
             )
             menu.remember(TaskInput(mode, content, video_entries[video_index].seconds))
-        else:
+        if not task_selected:
             print(
                 "[Controls] s stand -> Enter task mode -> 1/2/3/4 modality -> input -> ] run",
                 flush=True,
@@ -1056,12 +1120,17 @@ def main() -> int:
         action_mode_armed = False
         action_started = False
         planner_recovery_pending = False
+        bridge_stop_pending = False
 
-        def recover_wbc_after_bridge_fault() -> bool:
-            nonlocal action_started, action_mode_armed, planner_recovery_pending
+        def return_wbc_to_stand(on_wait: Callable[[], object] | None = None) -> bool:
+            nonlocal action_started, action_mode_armed, planner_recovery_pending, camera_start_at
+            camera_start_at = None
             try:
                 handoff_wbc_to_planner(
-                    wbc_process, log_dir / "wbc.log", args.planner_handoff_timeout
+                    wbc_process,
+                    log_dir / "wbc.log",
+                    args.planner_handoff_timeout,
+                    on_wait=on_wait,
                 )
             except Exception as exc:
                 action_started = False
@@ -1072,7 +1141,7 @@ def main() -> int:
                     flush=True,
                 )
                 print(
-                    "[client] press ! to retry planner takeover, or o for an explicit global stop",
+                    "[client] press ENTER or ! to retry planner takeover, or o for emergency stop",
                     flush=True,
                 )
                 return False
@@ -1091,7 +1160,7 @@ def main() -> int:
                 bridge_process = None
                 prepared_video_index = None
                 clean_paths([start_flag, stop_flag, bridge_ready_flag, first_pose_flag])
-                recovered = recover_wbc_after_bridge_fault()
+                recovered = return_wbc_to_stand()
                 if recovered:
                     print(
                         "[client] WBC remains active in planner stand; fix the input/server mode, then press ENTER to retry",
@@ -1101,11 +1170,47 @@ def main() -> int:
 
         with raw_terminal():
             key_reader = KeyReader(sys.stdin.fileno())
+
+            def read_wait_key() -> str | None:
+                key = key_reader.read(timeout=0.0)
+                if key in ("o", "O", "\x03"):
+                    send_wbc_key(wbc_process, "o")
+                    raise KeyboardInterrupt
+                return key
+
+            def check_first_pose_keys() -> None:
+                if read_wait_key() in ("\n", "\r", "!"):
+                    raise PlannerStandRequested
+
+            def stop_motion_and_stand() -> None:
+                nonlocal bridge_stop_pending
+                if not bridge_stop_pending:
+                    if not return_wbc_to_stand(on_wait=read_wait_key):
+                        return
+                    bridge_stop_pending = True
+                try:
+                    stop_prepared_bridge(on_wait=read_wait_key)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(
+                        f"[client] WBC planner holds the stand, but motion stream cleanup failed; press ENTER or ! to retry ({exc})",
+                        flush=True,
+                    )
+                    return
+                bridge_stop_pending = False
+                print(
+                    "[client] returned to WBC planner stand; press ENTER to prepare the next motion",
+                    flush=True,
+                )
+
             while True:
                 for name, proc in [("g1_state", state_process), ("wbc", wbc_process)]:
                     if proc is not None and proc.poll() is not None:
                         raise RuntimeError(f"{name} exited with code {proc.poll()}")
-                if bridge_process is not None and bridge_process.poll() is not None:
+                if (
+                    not bridge_stop_pending
+                    and bridge_process is not None
+                    and bridge_process.poll() is not None
+                ):
                     bridge_code = bridge_process.poll()
                     if action_started and bridge_code == 0:
                         completed_video_index = (
@@ -1126,7 +1231,7 @@ def main() -> int:
                         print_wbc_tail_check(log_dir / "wbc.log", motion_end_frame)
                         bridge_process = None
                         prepared_video_index = None
-                        if recover_wbc_after_bridge_fault():
+                        if return_wbc_to_stand():
                             print("[client] ready for next Movens motion", flush=True)
                     else:
                         print(
@@ -1135,17 +1240,35 @@ def main() -> int:
                         )
                         bridge_process = None
                         prepared_video_index = None
-                        recovered = recover_wbc_after_bridge_fault()
+                        recovered = return_wbc_to_stand()
                         clean_paths(
                             [start_flag, stop_flag, bridge_ready_flag, first_pose_flag]
                         )
                         if recovered:
                             print(
-                                "[client] Movens stopped, but WBC remains active in planner stand; press ENTER to prepare another attempt or o to stop",
+                                "[client] Movens stopped, but WBC remains active in planner stand; press ENTER to prepare another attempt (o = emergency damping stop, robot goes limp)",
                                 flush=True,
                             )
                         continue
-                key = key_reader.read(timeout=0.2)
+                key_timeout = 0.2
+                if camera_start_at is not None:
+                    key_timeout = min(
+                        key_timeout, max(0.0, camera_start_at - time.monotonic())
+                    )
+                key = key_reader.read(timeout=key_timeout)
+                if key == "\r":
+                    key = "\n"
+                camera_start_due = False
+                if camera_start_at is not None:
+                    if key in ("o", "O", "\x03", "!", "\n"):
+                        camera_start_at = None
+                        print("[client] camera countdown cancelled", flush=True)
+                    elif key is None and time.monotonic() >= camera_start_at:
+                        camera_start_at = None
+                        camera_start_due = True
+                        key = "]"
+                    else:
+                        continue
                 if key is None:
                     continue
                 key_lower = key.lower()
@@ -1197,16 +1320,12 @@ def main() -> int:
                     write_flag(stop_flag, str(time.time()))
                     send_wbc_key(wbc_process, "o")
                     return 0
-                if planner_recovery_pending:
-                    if key == "!":
-                        if recover_wbc_after_bridge_fault():
-                            print(
-                                "[client] planner recovery confirmed; ready for another attempt",
-                                flush=True,
-                            )
+                if planner_recovery_pending or bridge_stop_pending:
+                    if key in ("\n", "!"):
+                        stop_motion_and_stand()
                     else:
                         print(
-                            "[client] planner recovery is pending; press ! to retry or o to stop",
+                            "[client] press ENTER or ! to finish returning to stand, or o for emergency stop",
                             flush=True,
                         )
                     continue
@@ -1253,32 +1372,20 @@ def main() -> int:
                     if action_mode_armed:
                         prepare_or_recover()
                     continue
+                if key in ("\n", "!") and (action_mode_armed or action_started):
+                    stop_motion_and_stand()
+                    continue
                 if key == "\n":
-                    if action_started:
-                        print(
-                            "[client] Movens motion is running; ENTER ignored until it finishes",
-                            flush=True,
-                        )
-                        continue
-                    if action_mode_armed:
-                        action_mode_armed = False
-                        send_wbc_key(wbc_process, "!\n")
-                        stop_prepared_bridge()
-                        print(
-                            "[client] switched WBC back to WBC planner stand",
-                            flush=True,
-                        )
-                    else:
-                        action_mode_armed = True
-                        send_wbc_key(wbc_process, "#")
-                        print(
-                            "[client] switched WBC to action/ZMQ interface; press ] to run Movens motion",
-                            flush=True,
-                        )
-                        menu.show()
-                        if task_selected:
-                            print_input_selection(args, video_entries, video_index)
-                            prepare_or_recover()
+                    action_mode_armed = True
+                    send_wbc_key(wbc_process, "#")
+                    print(
+                        "[client] switched WBC to action/ZMQ interface; press ] to run Movens motion",
+                        flush=True,
+                    )
+                    menu.show()
+                    if task_selected:
+                        print_input_selection(args, video_entries, video_index)
+                        prepare_or_recover()
                     continue
                 if key == "#":
                     action_mode_armed = True
@@ -1299,25 +1406,46 @@ def main() -> int:
                     print("[client] switched WBC back to WBC planner stand", flush=True)
                     continue
                 if key == "]":
-                    if action_started:
-                        print("[client] Movens motion is already running", flush=True)
-                        continue
-                    if not action_mode_armed:
-                        action_mode_armed = True
-                        send_wbc_key(wbc_process, "#")
-                        print(
-                            "[client] switched WBC to action/ZMQ interface", flush=True
-                        )
-                        time.sleep(0.3)
-                    if not task_selected:
-                        menu.show()
-                        print(
-                            "[Task] Select a modality and enter its input first.",
-                            flush=True,
-                        )
-                        continue
-                    if not prepare_or_recover():
-                        continue
+                    if camera_start_due:
+                        if (
+                            not action_mode_armed
+                            or bridge_process is None
+                            or bridge_process.poll() is not None
+                            or prepared_video_index != video_index
+                        ):
+                            continue
+                    else:
+                        if action_started:
+                            print(
+                                "[client] Movens motion is already running", flush=True
+                            )
+                            continue
+                        if not action_mode_armed:
+                            action_mode_armed = True
+                            send_wbc_key(wbc_process, "#")
+                            print(
+                                "[client] switched WBC to action/ZMQ interface",
+                                flush=True,
+                            )
+                            time.sleep(0.3)
+                        if not task_selected:
+                            menu.show()
+                            print(
+                                "[Task] Select a modality and enter its input first.",
+                                flush=True,
+                            )
+                            continue
+                        if not prepare_or_recover():
+                            continue
+                        if args.visual_input_mode == "remote_camera_stream":
+                            camera_start_at = (
+                                time.monotonic() + CAMERA_START_DELAY_SECONDS
+                            )
+                            print(
+                                f"[client] camera motion starts in {CAMERA_START_DELAY_SECONDS:.0f} s; press ENTER or ! to cancel and return to stand, o for emergency stop",
+                                flush=True,
+                            )
+                            continue
                     print_input_selection(args, video_entries, video_index)
                     print(
                         "[client] Movens motion requested; enabling WBC ZMQ stream",
@@ -1332,7 +1460,11 @@ def main() -> int:
                             timeout=args.first_pose_timeout,
                             process=bridge_process,
                             name="bridge",
+                            on_wait=check_first_pose_keys,
                         )
+                    except PlannerStandRequested:
+                        stop_motion_and_stand()
+                        continue
                     except Exception as exc:
                         print(
                             f"[client] Movens failed before the first safe pose: {exc}",
@@ -1342,13 +1474,13 @@ def main() -> int:
                         stop_process("bridge", bridge_process)
                         bridge_process = None
                         prepared_video_index = None
-                        recovered = recover_wbc_after_bridge_fault()
+                        recovered = return_wbc_to_stand()
                         clean_paths(
                             [start_flag, stop_flag, bridge_ready_flag, first_pose_flag]
                         )
                         if recovered:
                             print(
-                                "[client] WBC remains active in planner stand; press ENTER to prepare another attempt or o to stop",
+                                "[client] WBC remains active in planner stand; press ENTER to prepare another attempt (o = emergency damping stop, robot goes limp)",
                                 flush=True,
                             )
                         continue

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
@@ -92,6 +94,60 @@ class MediaStore:
         return media
 
 
+class CameraClips:
+    def __init__(self, limit=8):
+        self.limit = limit
+        self.received = {}
+        self.decoded = {}
+
+    def keep(self, packet):
+        condition = packet.get("condition") if isinstance(packet, dict) else None
+        if not isinstance(condition, dict) or "camera_clip_frames_b64" not in condition:
+            return
+        clip_id = str(condition.get("camera_clip_id", ""))
+        self.received.pop(clip_id, None)
+        self.decoded.pop(clip_id, None)
+        self.received[clip_id] = condition
+        while len(self.received) > self.limit:
+            oldest = next(iter(self.received))
+            del self.received[oldest]
+            self.decoded.pop(oldest, None)
+
+    def media(self, condition):
+        fps = float(condition.get("video_sample_fps", 8.0))
+        if not np.isfinite(fps) or fps <= 0:
+            raise ValueError("Camera clip sample fps must be positive")
+        clip_id = str(condition.get("camera_clip_id", ""))
+        if clip_id not in self.decoded:
+            packed = self.received.get(clip_id)
+            if packed is None:
+                raise ValueError("Camera clip frames were not received")
+            self.decoded[clip_id] = decode_camera_clip(packed)
+        return dict(video=self.decoded[clip_id], sample_fps=fps)
+
+
+def decode_camera_clip(condition):
+    if condition.get("camera_clip_codec") != "npy.zlib":
+        raise ValueError("Unsupported camera clip codec")
+    packed = base64.b64decode(str(condition.get("camera_clip_frames_b64", "")), validate=True)
+    inflater = zlib.decompressobj()
+    raw = inflater.decompress(packed, 64 * 1024 * 1024)
+    if inflater.unconsumed_tail or not inflater.eof:
+        raise ValueError("Camera clip is truncated or exceeds 64 MiB")
+    frames = np.load(io.BytesIO(raw), allow_pickle=False)
+    shape = tuple(int(x) for x in condition.get("camera_clip_shape", ()))
+    if (
+        not isinstance(frames, np.ndarray)
+        or frames.dtype != np.uint8
+        or frames.ndim != 4
+        or frames.shape[-1] != 3
+        or not 1 <= len(frames) <= 32
+        or frames.shape != shape
+    ):
+        raise ValueError("Camera clip must hold 1-32 uint8 RGB frames of the declared shape")
+    return frames
+
+
 class TransportFixture:
     def infer(self, state, mode, prompt, media, frame, target, previous=None):
         return (np.repeat(np.asarray(state)[None], 30, axis=0), {})
@@ -117,7 +173,13 @@ def make_app(policy, checkpoint="", fixture=False):
         return dict(
             status="ok",
             input_mode="auto",
-            supported_input_modes=["text", "music", "audio", "video_clip"],
+            supported_input_modes=[
+                "text",
+                "music",
+                "audio",
+                "video_clip",
+                "remote_camera_stream",
+            ],
             protocol_version=PROTOCOL,
             model_action_dim=40,
             action_dim=36,
@@ -138,6 +200,7 @@ def make_app(policy, checkpoint="", fixture=False):
             await ws.close(code=1013)
             return
         busy = True
+        clips = CameraClips()
         receiver = None
         latest = None
         last_rx = time.monotonic()
@@ -149,6 +212,7 @@ def make_app(policy, checkpoint="", fixture=False):
             try:
                 while True:
                     latest = decode(await ws.receive_text())
+                    clips.keep(latest)
                     last_rx = time.monotonic()
                     updated.set()
             finally:
@@ -157,13 +221,18 @@ def make_app(policy, checkpoint="", fixture=False):
 
         try:
             initial = decode(await asyncio.wait_for(ws.receive_text(), timeout=15))
+            clips.keep(initial)
             latest = initial
             last_rx = time.monotonic()
             state, mode, prompt, cond, target, client_frame = observation(initial)
             receiver = asyncio.create_task(receive())
             if client_frame != 0:
                 raise ValueError("New sessions must start at frame zero")
-            media = await asyncio.to_thread(store.prepare, mode, cond)
+            camera = cond.get("input_mode") == "remote_camera_stream"
+            if camera:
+                media = clips.media(cond)
+            else:
+                media = await asyncio.to_thread(store.prepare, mode, cond)
             identity = (
                 mode,
                 prompt,
@@ -238,7 +307,9 @@ def make_app(policy, checkpoint="", fixture=False):
                 await asyncio.sleep(max(0, next_emit - 0.18 - time.monotonic()))
                 if time.monotonic() - last_rx > 0.2:
                     raise TimeoutError("Stale websocket observation")
-                state, _, _, _, _, ack = observation(latest)
+                state, _, _, cond, _, ack = observation(latest)
+                if camera:
+                    media = clips.media(cond)
                 tick = time.monotonic()
                 absolute, next_previous = await asyncio.to_thread(
                     policy.infer, state, mode, prompt, media, frame, target, previous

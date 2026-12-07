@@ -1,11 +1,13 @@
 import argparse
 import base64
 import hashlib
+import io
 import json
 import select
 from pathlib import Path
 import time
 import urllib.request
+import zlib
 import numpy as np
 import websocket
 from protocol import PROTOCOL, encode, decode
@@ -64,10 +66,23 @@ def run_probe(
     pose = np.asarray(pose, dtype=np.float32)
     state = np.concatenate([pose[7:][mapping], pose[:3], pose[3:7]])
     condition = dict(
-        input_mode=dict(speech="audio", video="video_clip").get(mode, mode),
+        input_mode=dict(
+            speech="audio", video="video_clip", camera="remote_camera_stream"
+        ).get(mode, mode),
         progress_target_frames=max(61, round(seconds * 50)),
         client_frame=0,
     )
+    if mode == "camera":
+        buffer = io.BytesIO()
+        np.save(buffer, np.zeros((5, 194, 258, 3), dtype=np.uint8), allow_pickle=False)
+        condition.update(
+            camera_clip_id=hashlib.sha256(buffer.getvalue()).hexdigest(),
+            camera_clip_codec="npy.zlib",
+            camera_clip_shape=[5, 194, 258, 3],
+            camera_clip_frames_b64=base64.b64encode(
+                zlib.compress(buffer.getvalue(), 1)
+            ).decode(),
+        )
     if media:
         raw = Path(media).read_bytes()
         key = "video" if mode == "video" else "audio"
@@ -148,7 +163,9 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=8014)
     p.add_argument("--allow-transport-fixture", action="store_true")
     p.add_argument(
-        "--modality", choices=["text", "music", "speech", "video"], default="text"
+        "--modality",
+        choices=["text", "music", "speech", "video", "camera"],
+        default="text",
     )
     p.add_argument("--media", type=Path)
     a = p.parse_args()

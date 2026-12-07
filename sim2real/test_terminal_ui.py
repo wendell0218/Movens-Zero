@@ -162,6 +162,65 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(flags.count(args.start_flag_path), 1)
         self.assertIn("\n]", commands)
 
+    def test_camera_countdown_then_enter_returns_to_stand(self):
+        import controller as jog
+
+        with patch(
+            "sys.argv",
+            ["jog", "--visual-input-mode", "remote_camera_stream", "--max-seconds", "10"],
+        ):
+            args = jog.parse_args()
+        clock = [0.0]
+        keys = iter(["s", "\n", "]", None, "\n", "o"])
+
+        def read(timeout=0.2):
+            key = next(keys)
+            if key is None:
+                clock[0] += 5.0
+            return key
+
+        reader = MagicMock()
+        reader.read.side_effect = read
+        proc = MagicMock()
+        proc.poll.return_value = None
+        flags = []
+        commands = []
+        launches = []
+        with (
+            patch.object(jog, "parse_args", return_value=args),
+            patch.object(jog.sys.stdin, "isatty", return_value=True),
+            patch.object(jog, "raw_terminal", return_value=nullcontext()),
+            patch("terminal_ui.KeyReader", return_value=reader),
+            patch.object(jog.shutil, "which", return_value="/usr/bin/ffmpeg"),
+            patch.object(jog, "wait_movens_server"),
+            patch.object(jog, "wait_live_state"),
+            patch.object(jog, "wait_log_pattern"),
+            patch.object(jog, "wait_file"),
+            patch.object(jog, "handoff_wbc_to_planner") as handoff,
+            patch.object(
+                jog,
+                "start_process",
+                side_effect=lambda *a, **kw: launches.append((a, kw)) or proc,
+            ),
+            patch.object(jog, "stop_process"),
+            patch.object(jog, "clean_paths"),
+            patch.object(jog.time, "sleep"),
+            patch.object(jog.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(
+                jog, "send_wbc_key", side_effect=lambda p, k: commands.append(k)
+            ),
+            patch.object(
+                jog, "write_flag", side_effect=lambda p, v: flags.append(str(p))
+            ),
+        ):
+            self.assertEqual(jog.main(), 0)
+        bridge = [kw for a, kw in launches if a[0] == "bridge"]
+        self.assertEqual(len(bridge), 1)
+        self.assertEqual(bridge[0]["env"]["PREWARM_VIDEO_CACHE"], "0")
+        self.assertEqual(flags.count(args.start_flag_path), 1)
+        self.assertEqual(handoff.call_count, 1)
+        self.assertEqual(commands[:3], ["\n]", "#", "\n"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

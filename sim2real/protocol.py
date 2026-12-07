@@ -10,6 +10,7 @@ MODES = {
     "speech": "speech",
     "video_clip": "video",
     "video": "video",
+    "remote_camera_stream": "video",
 }
 
 

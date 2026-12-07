@@ -108,6 +108,10 @@ class Root40Policy:
             arguments["sound"] = sound_segment(media["audio"], settings.sampling_rate,
                 frame / 50 - settings.left_context_seconds,
                 settings.window_seconds + settings.left_context_seconds)
+        elif mode == "video" and "video" in media:
+            arguments["video"] = media["video"]
+            arguments["video_sample_fps"] = media["sample_fps"]
+            arguments["video_size_pixels"] = self.config.modalities.video.size_pixels
         elif mode == "video":
             if frame not in self.video_cache:
                 settings = self.config.modalities.video

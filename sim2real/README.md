@@ -93,13 +93,13 @@ The client starts the state reader and controller processes. Use the keyboard to
 | Key | Action |
 | --- | --- |
 | `s` | Start standing in planner mode |
-| Enter while idle | Switch between planner and task mode |
+| Enter | Switch between planner and task mode; during motion, return to planner mode |
 | `1` / `2` / `3` / `4` | Select text / video / speech / music in task mode |
 | Enter while editing | Confirm the description or local media path |
 | `]` | Prepare and run the selected task |
 | `h` | Select an input from this session's history |
 | `!` | Return to planner mode |
-| `o` outside editing / Ctrl+C | Stop / exit |
+| `o` outside editing / Ctrl+C | Emergency damping stop and exit; the robot goes limp |
 
 Input changes are disabled during motion. While entering a description or path, Esc cancels editing and `o` is ordinary text.
 
@@ -115,6 +115,27 @@ source sim2real/client.sh --modality music --music /path/on/g1/music.wav
 ```
 
 These commands use the same activation keys. Text and speech default to six seconds; `--seconds` changes their duration. Video and music follow the media duration. Media files must exist on the G1, which uploads them to the server.
+
+## 6. Real-Time Video Teleoperation
+
+The G1 follows a person filmed by a webcam on the operator's computer. The computer streams the camera to the G1 over SSH; for each 0.4-second motion chunk, the G1 sends the newest 0.6-second clip to the server. The computer needs FFmpeg, SSH access to the G1, and a clone of this repository. The examples below use a MacBook's built-in camera.
+
+Check camera support without moving the robot, then start the client in camera mode. `--seconds` sets the following duration (default 10):
+
+```bash
+source sim2real/client.sh --dry-run --modality camera
+source sim2real/client.sh --modality camera --seconds 30
+```
+
+Press `s` to stand, then Enter. When the G1 prints `waiting for remote stream on 127.0.0.1:18080`, start the stream on the computer:
+
+```bash
+source sim2real/camera_stream.sh unitree@<g1-address>
+```
+
+After `bridge prepared` appears, press `]`. Following starts after a 3-second countdown so the performer can step into full view. Enter or `!` returns to planner mode at any time. If the newest camera frame is older than 250 ms when a chunk starts (`REMOTE_CAMERA_MAX_AGE_MS`), the motion stops and the robot returns to planner mode. For another run, press Enter on the G1 and restart the stream on the computer.
+
+By default, the stream reads the MacBook camera (`CAMERA_FORMAT=avfoundation`, `CAMERA_INPUT=0:none`) at 640x480 and 30 fps. Override `CAMERA_FORMAT`, `CAMERA_INPUT`, `CAMERA_SIZE`, `CAMERA_FPS`, or `G1_REPO` (repository path on the G1, relative to its home) in the computer's `.sim2real.env`; on Linux, for example, set `CAMERA_FORMAT=v4l2` and `CAMERA_INPUT=/dev/video0`. On macOS, list cameras with `ffmpeg -f avfoundation -list_devices true -i ''`. A different size also needs `REMOTE_CAMERA_WIDTH` and `REMOTE_CAMERA_HEIGHT` on the G1.
 
 ## Logs
 

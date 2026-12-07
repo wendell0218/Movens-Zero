@@ -31,6 +31,8 @@ from motion_transport import (
 )
 
 WIRE_ACTION_DIM = 36
+WBC_PREVIEW_LOOKAHEAD_FRAMES = 46
+WBC_PREVIEW_MARGIN_FRAMES = 4
 DEFAULT_GENERATED_JOINT_POS_CSV = (
     Path(__file__).resolve().parent / "logs/generated_joint_pos_real.csv"
 )
@@ -256,6 +258,11 @@ def parse_args() -> argparse.Namespace:
         default=float(os.environ.get("REMOTE_CAMERA_WARMUP_TIMEOUT", "30.0")),
     )
     parser.add_argument(
+        "--remote-camera-max-age-ms",
+        type=float,
+        default=float(os.environ.get("REMOTE_CAMERA_MAX_AGE_MS", "250")),
+    )
+    parser.add_argument(
         "--inline-video-bytes",
         action="store_true",
         default=os.environ.get("INLINE_VIDEO_BYTES", "0") == "1",
@@ -409,6 +416,24 @@ def append_stationary_tail(
         np.concatenate([body_quat, padding_body_quat], axis=0),
         np.concatenate([frame_indices, padding_frame_indices], axis=0),
     )
+
+
+def use_wbc_camera_preview(args: argparse.Namespace) -> bool:
+    if (
+        args.visual_input_mode != "remote_camera_stream"
+        or not args.orchestrator_managed_handoff
+    ):
+        return False
+    default_config = "policy/release/observation_config.yaml"
+    return (os.environ.get("WBC_OBS_CONFIG") or default_config) == default_config
+
+
+def wbc_preview_padding_frames(advance_frames: int, playable_frames: int) -> int:
+    packet_frames = (
+        advance_frames + WBC_PREVIEW_LOOKAHEAD_FRAMES + WBC_PREVIEW_MARGIN_FRAMES
+    )
+    missing = packet_frames - playable_frames
+    return max(0, min(missing, WBC_PREVIEW_LOOKAHEAD_FRAMES))
 
 
 def validate_action_chunk(
@@ -684,6 +709,8 @@ class RemoteCameraStreamClipProvider:
         self.error: str | None = None
         self.cached_cursor: int | None = None
         self.cached_clip: tuple[str, np.ndarray, int, int, float] | None = None
+        self.max_age_sec = float(args.remote_camera_max_age_ms) / 1000.0
+        self.stale_error: str | None = None
         self.cmd = [
             ffmpeg_bin(),
             "-hide_banner",
@@ -704,6 +731,11 @@ class RemoteCameraStreamClipProvider:
     def start(self) -> None:
         print(
             f"[camera-real] starting source={self.source_label} sample_fps={self.sample_fps} clip={self.duration_sec:.3f}s/{self.clip_frames}frames out={self.out_w}x{self.out_h}",
+            flush=True,
+        )
+        print(
+            f"[camera-real] stale check: max_age={self.max_age_sec * 1000.0:.0f}ms"
+            + ("" if self.max_age_sec > 0.0 else " (disabled)"),
             flush=True,
         )
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -837,6 +869,13 @@ class RemoteCameraStreamClipProvider:
             first_seq = selected[0][0]
             last_seq = selected[-1][0]
             last_perf = selected[-1][1]
+            age_sec = time.perf_counter() - last_perf
+            if self.max_age_sec > 0.0 and age_sec > self.max_age_sec:
+                self.stale_error = (
+                    f"remote camera frame is stale: newest frame age={age_sec * 1000.0:.0f}ms > {self.max_age_sec * 1000.0:.0f}ms (frames {first_seq}..{last_seq}, cursor {cursor})"
+                    + (f"; {self.error}" if self.error else "")
+                )
+                raise RuntimeError(self.stale_error)
             video = np.stack([item[2] for item in selected], axis=0)
         key_text = f"{self.source_label}|{cursor}|{first_seq}|{last_seq}|{last_perf:.6f}|{video.shape}"
         clip_id = hashlib.sha256(key_text.encode("utf-8")).hexdigest()
@@ -861,7 +900,7 @@ class RemoteCameraStreamClipProvider:
             pass
         try:
             proc.terminate()
-            proc.wait(timeout=1.0)
+            proc.wait(timeout=0.2)
         except Exception:
             try:
                 proc.kill()
@@ -1112,6 +1151,7 @@ def load_initial_state_real(args: argparse.Namespace) -> np.ndarray:
 def main() -> int:
     args = parse_args()
     args.visual_input_mode = str(args.visual_input_mode).strip().lower()
+    camera_preview = use_wbc_camera_preview(args)
     if int(args.pose_chunk_frames) != 30 or int(args.pose_chunk_advance_frames) != 20:
         raise ValueError(
             f"this v26 WBC bridge requires pose chunk/advance 30/20 to match the target RTC contract, got {args.pose_chunk_frames}/{args.pose_chunk_advance_frames}"
@@ -1659,16 +1699,23 @@ def main() -> int:
             tail_padding_count = 0
             if is_final_real_chunk and int(args.tail_padding_frames) > 0:
                 tail_padding_count = int(args.tail_padding_frames)
+                tail_padding_sent = True
+            preview_padding_count = 0
+            if camera_preview:
+                preview_padding_count = wbc_preview_padding_frames(
+                    advance_frames, n + tail_padding_count
+                )
+            stationary_padding = tail_padding_count + preview_padding_count
+            if stationary_padding:
                 send_joint_pos, send_joint_vel, send_body_quat, send_frame_indices = (
                     append_stationary_tail(
                         joint_pos,
                         joint_vel,
                         body_quat,
                         frame_indices,
-                        tail_padding_count,
+                        stationary_padding,
                     )
                 )
-                tail_padding_sent = True
             if start_time is None:
                 start_time = time.time()
                 start_perf = time.perf_counter()
@@ -1720,7 +1767,7 @@ def main() -> int:
                     else -1.0
                 )
                 print(
-                    f"[bridge-real] frames={frame_idx}..{frame_idx + n - 1} wbc_frames={int(send_frame_indices[0])}..{int(send_frame_indices[-1])} advance={advance_frames} tail_padding={tail_padding_count} wall_frame={wall_frame} send_ahead={send_ahead_frames} root=({root[0]:.3f},{root[1]:.3f},{root[2]:.3f}) tail=({tail_root[0]:.3f},{tail_root[1]:.3f},{tail_root[2]:.3f}) action_shape={actions.shape} server_version={action_meta.get('version')} chunk_version={action_meta.get('chunk_version')} ctrl_frames={action_meta.get('controller_generated_frames')} action_age={action_age_ms:.1f}ms tick_late={tick_late_ms:.1f}ms pose_send={pose_send_ms:.2f}ms csv={csv_ms:.2f}ms live_age={live_age:.3f}s",
+                    f"[bridge-real] frames={frame_idx}..{frame_idx + n - 1} wbc_frames={int(send_frame_indices[0])}..{int(send_frame_indices[-1])} advance={advance_frames} tail_padding={tail_padding_count} preview_padding={preview_padding_count} wall_frame={wall_frame} send_ahead={send_ahead_frames} root=({root[0]:.3f},{root[1]:.3f},{root[2]:.3f}) tail=({tail_root[0]:.3f},{tail_root[1]:.3f},{tail_root[2]:.3f}) action_shape={actions.shape} server_version={action_meta.get('version')} chunk_version={action_meta.get('chunk_version')} ctrl_frames={action_meta.get('controller_generated_frames')} action_age={action_age_ms:.1f}ms tick_late={tick_late_ms:.1f}ms pose_send={pose_send_ms:.2f}ms csv={csv_ms:.2f}ms live_age={live_age:.3f}s",
                     flush=True,
                 )
             frame_idx += advance_frames
@@ -1733,6 +1780,8 @@ def main() -> int:
                 prompt_state["video_frame_cursor"] = int(frame_idx)
             if args.pose_chunk_send_seconds > 0:
                 time.sleep(args.pose_chunk_send_seconds)
+        if camera_provider is not None and camera_provider.stale_error:
+            raise RuntimeError(camera_provider.stale_error)
         if completed_stream and tail_padding_sent:
             hold_seconds = max(0.0, float(args.tail_padding_hold_seconds))
             print(

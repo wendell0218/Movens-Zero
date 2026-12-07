@@ -38,7 +38,15 @@ class ContractTests(unittest.TestCase):
             decode('{"__numpy__":"", "dtype":"O", "shape":[0]}')
 
     def test_observation(self):
-        for mode in ["text", "music", "audio", "speech", "video", "video_clip"]:
+        for mode in [
+            "text",
+            "music",
+            "audio",
+            "speech",
+            "video",
+            "video_clip",
+            "remote_camera_stream",
+        ]:
             result = observation(
                 dict(
                     state={"states": self.state},
