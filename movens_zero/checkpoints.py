@@ -7,7 +7,7 @@ MODEL_RELEASES = {
     "S": ("wendell0218/Movens-Zero-S", "5e229e1e398bdf33c309059e5ea3b561002a5515"),
     "M": ("wendell0218/Movens-Zero-M", "7ac8742c9bcd80900fd210965f454fa1bb6d8e91"),
     "L": ("wendell0218/Movens-Zero-L", "0755e4d06d4bb9f302ecc740a23d3865d4581590"),
-    "XL": ("wendell0218/Movens-Zero-XL", "37777d95bf5e82413dc54570fc51e0188c49d4c9"),
+    "XL": ("wendell0218/Movens-Zero-XL", "c6f3e4c913a37833ff43c6f65b6d4f30766e5b53"),
 }
 
 
