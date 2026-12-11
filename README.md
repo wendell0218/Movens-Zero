@@ -246,8 +246,6 @@ speech, music, and video inputs.
 
 ## License
 
-Project-specific code and checkpoint license terms have not yet been specified.
-
 Movens-Zero is improved using Qwen2.5-Omni-3B. Qwen weights are not distributed in this repository and remain subject to the [Qwen Research License](https://huggingface.co/Qwen/Qwen2.5-Omni-3B/raw/main/LICENSE), which permits non-commercial research and evaluation use unless a separate commercial license is obtained.
 
 ## Citation
