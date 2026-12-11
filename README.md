@@ -171,7 +171,7 @@ movens-zero \
 | <code>--cfg-scale</code> | CFG strength, default: <code>1.5</code> |
 | <code>--cfg-interval</code> | Noise-time interval for CFG, default: <code>0.2 0.8</code> |
 | <code>--seed</code> | Random seed, default: <code>0</code> |
-| <code>--no-auto-zoom</code> | Video only: disable zooming in on the main person when they appear small |
+| <code>--auto-zoom</code> | Video only: zoom in on the main person when they appear small, default: off |
 | <code>--device</code> | Torch device, default: <code>cuda:0</code> |
 | <code>--attention-implementation</code> | Qwen attention backend: <code>sdpa</code> or <code>flash_attention_2</code> |
 

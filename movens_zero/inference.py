@@ -62,8 +62,8 @@ def parse_args(default_mode: str | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--cfg-scale", type=float)
     parser.add_argument("--cfg-interval", nargs=2, type=float)
-    parser.add_argument("--auto-zoom", action=argparse.BooleanOptionalAction, default=True,
-                        help="Video only: zoom in on the main person when they appear small (default: on)")
+    parser.add_argument("--auto-zoom", action=argparse.BooleanOptionalAction, default=False,
+                        help="Video only: zoom in on the main person when they appear small (default: off)")
     args = parser.parse_args()
     if args.prompt is None:
         args.prompt = DEFAULT_PROMPTS[args.mode]
@@ -173,7 +173,8 @@ def main(default_mode: str | None = None) -> None:
         from movens_zero.auto_zoom import PersonZoom
         zoom = PersonZoom.from_video(input_path, int(config.modalities.video.size_pixels), args.device)
         video_decoder = zoom.decode
-        metadata["auto_zoom"] = dict(enabled=zoom.enabled, person_pixels=round(zoom.person_pixels, 1))
+        metadata["auto_zoom"] = dict(enabled=zoom.enabled, person_pixels=round(zoom.person_pixels, 1),
+                                     crop_ratio=round(zoom.ratio, 3))
 
     model = MovensZeroModel.from_pretrained(
         checkpoint_path=checkpoint_path,

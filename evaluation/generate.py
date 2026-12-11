@@ -37,8 +37,8 @@ parser.add_argument("--start-index", type=int, default=0)
 parser.add_argument("--end-index", type=int, default=0)
 parser.add_argument("--pack-only", action="store_true")
 parser.add_argument("--dry-run", action="store_true")
-parser.add_argument("--auto-zoom", action=argparse.BooleanOptionalAction, default=True,
-    help="Video only: zoom in on the main person when they appear small (default: on)")
+parser.add_argument("--auto-zoom", action=argparse.BooleanOptionalAction, default=False,
+    help="Video only: zoom in on the main person when they appear small (default: off)")
 args = parser.parse_args()
 
 metrics_root = args.metrics_root.expanduser().resolve()

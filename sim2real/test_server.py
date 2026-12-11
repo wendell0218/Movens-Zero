@@ -604,9 +604,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     def test_switch_settings(self):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("MOVENS_")}
         with mock.patch.dict(os.environ, clean, clear=True):
-            self.assertEqual(server_settings(), dict(infer_budget=0.12, emit_delay=0.06, batched_cfg=True, startup_warmup=True))
-            for name, key in (("MOVENS_BATCHED_CFG", "batched_cfg"), ("MOVENS_STARTUP_WARMUP", "startup_warmup")):
-                for value, expected in (("", True), ("1", True), ("0", False)):
+            self.assertEqual(server_settings(), dict(infer_budget=0.12, emit_delay=0.06, batched_cfg=True, startup_warmup=True, auto_zoom=False))
+            for name, key, default in (("MOVENS_BATCHED_CFG", "batched_cfg", True), ("MOVENS_STARTUP_WARMUP", "startup_warmup", True), ("MOVENS_AUTO_ZOOM", "auto_zoom", False)):
+                for value, expected in (("", default), ("1", True), ("0", False)):
                     with mock.patch.dict(os.environ, {name: value}):
                         self.assertEqual(server_settings()[key], expected)
                 for value in ("2", "yes", "true"):

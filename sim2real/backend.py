@@ -52,7 +52,7 @@ def checkpoint_preflight(project=PROJECT, weight=None, expected_sha256=None):
 
 
 class Root40Policy:
-    def __init__(self, verified, device="cuda:0", batched_cfg=False):
+    def __init__(self, verified, device="cuda:0", batched_cfg=False, auto_zoom=False):
         import torch
         from movens_zero.model import MovensZeroModel
         from movens_zero.normalization import MotionNormalizer
@@ -75,6 +75,39 @@ class Root40Policy:
         self.model.batched_cfg = batched_cfg
         self.sound = None
         self.video_cache = {}
+        self.video_frames = None
+        self.detector = None
+        if auto_zoom:
+            from movens_zero.auto_zoom import load_detector
+
+            try:
+                self.detector = load_detector(self.device)
+            except Exception as exc:
+                raise RuntimeError(f"Auto-zoom needs the torchvision person detector ({exc}); "
+                                   "set MOVENS_AUTO_ZOOM=0 to serve without it") from exc
+
+    def zoom(self, media, target):
+        from movens_zero.auto_zoom import PersonZoom
+
+        seconds = target / 50 + 1.0
+        if media.get("zoom_seconds", 0.0) < seconds:
+            zoom = PersonZoom.from_video(media["path"], self.config.modalities.video.size_pixels,
+                                         self.device, seconds, self.detector)
+            media.update(zoom=zoom, zoom_seconds=seconds)
+            print(f"[server] auto-zoom {'on' if zoom.enabled else 'off'}: person={zoom.person_pixels:.0f}px"
+                  f" crop={zoom.ratio:.2f}", flush=True)
+        return media["zoom"]
+
+    def frames(self, media, target):
+        from movens_zero.media import decode_video_frames
+
+        settings = self.config.modalities.video
+        seconds = target / 50 + 1.0
+        cached = self.video_frames
+        if cached is None or cached[0] != media["path"] or cached[1] < seconds:
+            frames, _, duration = decode_video_frames(media["path"], seconds, settings.sample_fps, settings.size_pixels)
+            self.video_frames = cached = (media["path"], seconds, frames, duration)
+        return cached[2], cached[3]
 
     def warmup(self, rounds=3):
         import time
@@ -90,7 +123,7 @@ class Root40Policy:
         return seconds
 
     def infer(self, state, mode, prompt, media, frame, target, previous=None, seed=0):
-        from movens_zero.media import decode_video_segment, sound_segment
+        from movens_zero.media import sound_segment, video_window
         from movens_zero.progress import build_future_progress
         from movens_zero.root40 import (choose_heading_anchor, build_root40_action, build_root40_state,
             recover_motion_abs_from_root40_action, reencode_root40_prefix)
@@ -129,8 +162,12 @@ class Root40Policy:
         elif mode == "video":
             if frame not in self.video_cache:
                 settings = self.config.modalities.video
-                self.video_cache = {frame: decode_video_segment(media["path"],
-                    frame / 50, 0.6, settings.sample_fps, settings.size_pixels)[0]}
+                if self.detector is None:
+                    clip = video_window(*self.frames(media, target), frame / 50, 0.6, settings.sample_fps)
+                else:
+                    clip = self.zoom(media, target).decode(media["path"],
+                        frame / 50, 0.6, settings.sample_fps, settings.size_pixels)[0]
+                self.video_cache = {frame: clip}
             arguments["video"] = self.video_cache[frame]
         with torch.inference_mode():
             if previous is None:

@@ -10,7 +10,7 @@ Run Movens-Zero on a GPU workstation and stream generated motion to a Unitree G1
 | Movens-Zero checkpoint and Qwen2.5-Omni-3B processor assets | [GR00T WholeBodyControl](https://github.com/NVlabs/GR00T-WholeBodyControl), including its executable and policy assets |
 | FFmpeg and FFprobe | FFmpeg and FFprobe |
 
-Both hosts need this repository and a reachable network connection. The G1 does not need Torch, CUDA, or Movens-Zero weights. See [Dependencies](DEPENDENCIES.md) for the controller revision and required assets.
+Both hosts need this repository, a reachable network connection, and Python's venv module (`python3.10-venv` on Ubuntu). The G1 does not need Torch, CUDA, or Movens-Zero weights. See [Dependencies](DEPENDENCIES.md) for the controller revision and required assets.
 
 ## 2. Set Up the Server
 
@@ -37,6 +37,8 @@ MOVENS_PORT=8014
 S, M, and L checkpoints are also supported; their architecture is detected from the weights. The backbone setting accepts the model ID above or a local model directory. SDPA is the default attention implementation.
 
 Before listening, the server runs a few camera-mode warm-up inferences and prints their durations (`MOVENS_STARTUP_WARMUP=1`). Each task starts with a preflight that requires the selected model and workstation to infer a chunk within **180 ms**. During the task, each inference starts `MOVENS_INFER_BUDGET_SECONDS` (default 0.12) before its chunk is due; keep this above the printed inference time. The time left for each inference is `min(0.18, 0.18 + budget - emit delay)` seconds, where the emit delay (`MOVENS_EMIT_DELAY_SECONDS`, default 0.06) applies only to camera mode. A slower chunk arrives late but is still played up to the G1's lateness limit; see [Operations](OPERATIONS.md#model-and-timing).
+
+For uploaded videos, the server can zoom in on the main person when they appear small; this is off by default. With `MOVENS_AUTO_ZOOM=1`, it loads a torchvision person detector at startup, and the first start downloads its weights (about 170 MB).
 
 ## 3. Set Up the Client
 
@@ -118,28 +120,42 @@ These commands use the same activation keys. Text and speech default to six seco
 
 ## 6. Real-Time Video Teleoperation
 
-The G1 follows a person filmed by a webcam on the operator's computer. The computer encodes each camera frame as a JPEG and streams the frames to the G1 over SSH; the G1 forwards them unchanged to the server, which generates each 0.4-second motion chunk from the newest frames when its inference starts. The computer needs FFmpeg, SSH access to the G1, and a clone of this repository. The examples below use a MacBook's built-in camera.
+The G1 follows a person filmed by a webcam on the operator's computer. The computer streams the camera over SSH to the G1, which forwards the frames to the server. The computer needs FFmpeg, SSH access to the G1, and a clone of this repository. The default settings use a Mac's built-in camera.
 
-Check camera support without moving the robot, then start the client in camera mode. The dry run uses the configured camera transport, so it also detects a server too old for JPEG frames. `--seconds` sets the following duration (default 10):
+1. On the G1, check camera mode without moving the robot, then start the client. `--seconds` sets how long the robot follows (default 10).
+
+   ```bash
+   source sim2real/client.sh --dry-run --modality camera
+   source sim2real/client.sh --modality camera --seconds 30
+   ```
+
+2. Press `s` to stand, then Enter. When the G1 prints `waiting for remote stream on 127.0.0.1:18080`, start the stream on the computer within two minutes:
+
+   ```bash
+   source sim2real/camera_stream.sh unitree@<g1-address>
+   ```
+
+3. When `bridge prepared` appears, press `]`. Following starts after a 3-second countdown. Enter or `!` returns to planner mode.
+
+4. The stream ends with the run. For another run, press Enter on the G1 and start the stream again.
+
+Late chunks are still played and can delay the rest of the run. If a chunk is more than `MOVENS_MAX_REFERENCE_LATE_MS` (set on the G1; default 1000) late, or the camera stream stalls for that long, the motion stops and the robot returns to planner mode. [Operations](OPERATIONS.md#model-and-timing) describes these timing rules and related settings in detail.
+
+To change the stream settings, create a configuration file on the operator's computer:
 
 ```bash
-source sim2real/client.sh --dry-run --modality camera
-source sim2real/client.sh --modality camera --seconds 30
+cp sim2real/config/camera.env.example .sim2real.env
 ```
 
-Press `s` to stand, then Enter. When the G1 prints `waiting for remote stream on 127.0.0.1:18080`, start the stream on the computer:
+`camera_stream.sh` reads this file when it starts; without it, the defaults below apply:
 
-```bash
-source sim2real/camera_stream.sh unitree@<g1-address>
-```
-
-After `bridge prepared` appears, press `]`. Following starts after a 3-second countdown so the performer can step into full view. Enter or `!` returns to planner mode at any time. Each inference needs a camera frame no older than 250 ms (`REMOTE_CAMERA_MAX_AGE_MS`). A late chunk, for example after a network stall, is still played: if it misses the controller's margin of about 180 ms, the controller holds its current reference until the chunk arrives and then continues without skipping, so the rest of the run stays that much behind. If a chunk is more than `MOVENS_MAX_REFERENCE_LATE_MS` (default 1000) behind its slot, or no fresh frame arrives within that time, the motion stops and the robot returns to planner mode; `MOVENS_MAX_REFERENCE_LATE_MS=180` on the G1 restores the previous strict rule. For another run, press Enter on the G1 and restart the stream on the computer.
-
-By default, the stream reads the MacBook camera (`CAMERA_FORMAT=avfoundation`, `CAMERA_INPUT=0:none`) at 640x480 and 30 fps and sends each frame as a 320x240 JPEG (`CAMERA_JPEG_SCALE=320:240`, `CAMERA_JPEG_QUALITY=5` as FFmpeg `-q:v`). The model input is only 258x194; 640x480 JPEG frames (about 40 KB each, 1.7 MB/s) stalled on Wi-Fi, while 320x240 frames take about 11 KB (0.45 MB/s). `sim2real/config/camera.env.example` lists all stream settings with their defaults; copy it to `.sim2real.env` on the computer to change them. `CAMERA_JPEG_SCALE` is written `W:H`, unlike `CAMERA_SIZE` (`WxH`); keep the aspect ratio of `CAMERA_SIZE`, or leave it empty to disable scaling. `REMOTE_CAMERA_PORT` must match the G1, and `G1_REPO` is the repository path on the G1, relative to its home. A different aspect ratio also needs `REMOTE_CAMERA_WIDTH` and `REMOTE_CAMERA_HEIGHT` on the G1. On Linux, for example, set `CAMERA_FORMAT=v4l2` and `CAMERA_INPUT=/dev/video0`. On macOS, list cameras with `ffmpeg -f avfoundation -list_devices true -i ''`.
-
-The previous MPEG-TS stream, which the G1 decodes with FFmpeg into clips, remains available: set `CAMERA_TRANSPORT=mpegts` on the computer and `REMOTE_CAMERA_TRANSPORT=mpegts` on the G1. The two settings must match; a mismatch is reported with an error when the stream connects.
-
-While streaming, do not open the webcam in another application: Photo Booth, for example, makes the camera switch resolution and distorts the stream. To see the camera view, play a copy of the stream with `ffplay` or use another camera.
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `CAMERA_FORMAT`, `CAMERA_INPUT` | `avfoundation`, `0:none` | FFmpeg camera device; on Linux, for example, `v4l2` and `/dev/video0` |
+| `CAMERA_SIZE`, `CAMERA_FPS` | `640x480`, `30` | Capture size and rate; for another aspect ratio, also set `REMOTE_CAMERA_WIDTH` and `REMOTE_CAMERA_HEIGHT` on the G1 |
+| `CAMERA_JPEG_SCALE`, `CAMERA_JPEG_QUALITY` | `320:240`, `5` | Sent size (`W:H`, same aspect ratio; empty keeps the captured size) and FFmpeg `-q:v` |
+| `CAMERA_TRANSPORT` | `jpeg` | `mpegts` selects the previous MPEG-TS stream; set `REMOTE_CAMERA_TRANSPORT` on the G1 to match |
+| `G1_REPO`, `REMOTE_CAMERA_PORT` | `Movens-Zero`, `18080` | Repository path relative to the G1's home, and the G1's camera port |
 
 ## Logs
 

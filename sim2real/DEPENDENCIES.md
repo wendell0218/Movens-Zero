@@ -20,6 +20,9 @@ During the task, each inference has min(0.18, 0.18 + budget - emit delay)
 seconds, where the budget is `MOVENS_INFER_BUDGET_SECONDS` and the emit delay is
 the camera-mode `MOVENS_EMIT_DELAY_SECONDS`; slower chunks arrive late and are
 tolerated up to `MOVENS_MAX_REFERENCE_LATE_MS` (see [Operations](OPERATIONS.md#model-and-timing)).
+With `MOVENS_AUTO_ZOOM=1` (off by default), the server also loads torchvision's Faster
+R-CNN ResNet-50 FPN v2 COCO detector to zoom in on small people in uploaded videos;
+its weights (about 170 MB) are downloaded to the PyTorch cache on the first start.
 
 ## G1 Onboard Computer
 

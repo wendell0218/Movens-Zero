@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from movens_zero.media import decode_sound, decode_video_segment, sound_segment
+from movens_zero.media import decode_sound, decode_video_frames, sound_segment, video_window
 from movens_zero.progress import build_future_progress
 from movens_zero.root40 import (
     build_root40_action,
@@ -27,6 +27,11 @@ def generate_root40_motion(model, config, normalizer, mode, prompt, input_path,
     generated = []
     if mode in ("speech", "music"):
         sound = decode_sound(Path(input_path), int(getattr(config.modalities, mode).sampling_rate))
+    frames = None
+    if mode == "video" and video_decoder is None:
+        settings = config.modalities.video
+        frames = decode_video_frames(Path(input_path), output_frames / config.motion.fps + 1.0,
+            settings.sample_fps, settings.size_pixels)
     for frame in range(0, output_frames, execute):
         anchor = choose_heading_anchor(current)
         state = build_root40_state(current, anchor, contact_protocol=contact)
@@ -47,9 +52,13 @@ def generate_root40_motion(model, config, normalizer, mode, prompt, input_path,
                 settings.window_seconds + settings.left_context_seconds)
         elif mode == "video":
             settings = config.modalities.video
-            arguments["video"], _, _ = (video_decoder or decode_video_segment)(Path(input_path),
-                frame / config.motion.fps, horizon / config.motion.fps,
-                settings.sample_fps, settings.size_pixels)
+            if frames is None:
+                arguments["video"], _, _ = video_decoder(Path(input_path),
+                    frame / config.motion.fps, horizon / config.motion.fps,
+                    settings.sample_fps, settings.size_pixels)
+            else:
+                arguments["video"] = video_window(frames[0], frames[2], frame / config.motion.fps,
+                    horizon / config.motion.fps, settings.sample_fps)
         if previous is None:
             prefix = build_root40_action(current, current, anchor, contact_protocol=contact)
         else:

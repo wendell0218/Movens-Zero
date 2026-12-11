@@ -225,8 +225,8 @@ def server_settings():
             raise ValueError(f"{name} must be a number from {low} to {high}, got {text!r}")
         return value
 
-    def switch(name):
-        text = os.environ.get(name) or "1"
+    def switch(name, default="1"):
+        text = os.environ.get(name) or default
         if text not in ("0", "1"):
             raise ValueError(f"{name} must be 0 or 1, got {text!r}")
         return text == "1"
@@ -236,6 +236,7 @@ def server_settings():
         emit_delay=number("MOVENS_EMIT_DELAY_SECONDS", "0.06", 0.0, 0.14),
         batched_cfg=switch("MOVENS_BATCHED_CFG"),
         startup_warmup=switch("MOVENS_STARTUP_WARMUP"),
+        auto_zoom=switch("MOVENS_AUTO_ZOOM", "0"),
     )
 
 
@@ -511,7 +512,7 @@ def main():
         )
         if args.check_only:
             return
-        policy = Root40Policy(verified, batched_cfg=settings["batched_cfg"])
+        policy = Root40Policy(verified, batched_cfg=settings["batched_cfg"], auto_zoom=settings["auto_zoom"])
         if settings["startup_warmup"]:
             print("[server] warmup seconds: " + ", ".join(f"{x:.3f}" for x in policy.warmup()), flush=True)
         app = make_app(policy, verified["sha256"])
@@ -519,7 +520,8 @@ def main():
             f"[server] infer_budget={app.state.infer_budget:.3f}s"
             f" emit_delay={app.state.emit_delay:.3f}s"
             f" batched_cfg={int(settings['batched_cfg'])}"
-            f" startup_warmup={int(settings['startup_warmup'])}",
+            f" startup_warmup={int(settings['startup_warmup'])}"
+            f" auto_zoom={int(settings['auto_zoom'])}",
             flush=True,
         )
     uvicorn.run(

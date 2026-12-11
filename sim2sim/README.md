@@ -77,6 +77,8 @@ source sim2sim/run.sh \
   --seconds 6 --output-dir outputs/sim2sim_video
 ```
 
+With `MOVENS_AUTO_ZOOM=1` on the server (off by default), a small person in the video is cropped and zoomed in on; see [Operations](../sim2real/OPERATIONS.md#model-and-timing).
+
 Use `--mode music` or `--mode speech` with an audio `--input-path` for the other modalities. `--seconds` sets the motion duration for every modality. Each run needs an empty output directory. Ctrl+C stops the processes launched for that run.
 
 ## 5. Render
