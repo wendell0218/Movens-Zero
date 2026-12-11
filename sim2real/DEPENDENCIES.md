@@ -15,7 +15,11 @@ one public S/M/L/XL root40 checkpoint plus Qwen2.5-Omni-3B configuration/process
 assets. CUDA BF16 is required. SDPA is the default; FlashAttention 2 is optional.
 The former 99,000-step deployment was tested on RTX 4090 with FlashAttention 2;
 this is not a performance guarantee for the larger public checkpoints. The
-180 ms inference deadline remains enforced.
+preflight at the start of each task requires inference within 180 ms per chunk.
+During the task, each inference has min(0.18, 0.18 + budget - emit delay)
+seconds, where the budget is `MOVENS_INFER_BUDGET_SECONDS` and the emit delay is
+the camera-mode `MOVENS_EMIT_DELAY_SECONDS`; slower chunks arrive late and are
+tolerated up to `MOVENS_MAX_REFERENCE_LATE_MS` (see [Operations](OPERATIONS.md#model-and-timing)).
 
 ## G1 Onboard Computer
 

@@ -507,6 +507,8 @@ class _ActionExpert(nn.Module):
 
 
 class MovensZeroModel(nn.Module):
+    batched_cfg = False
+
     def __init__(self, backbone: nn.Module, processor: Any, config: Any) -> None:
         super().__init__()
         self.config = _model_config(config)
@@ -915,6 +917,12 @@ class MovensZeroModel(nn.Module):
         value = noise_level
         if interval is not None and not interval[0] <= value <= interval[1]:
             scale = 1.0
+        if scale != 1.0 and self.batched_cfg:
+            twice = lambda x: None if x is None else torch.cat([x, x])
+            conditional, unconditional = self.action_expert(
+                twice(actions), twice(timestep), twice(context), twice(states), twice(progress),
+                torch.cat([context_mask, torch.zeros_like(context_mask)])).chunk(2)
+            return unconditional + scale * (conditional - unconditional)
         conditional = self.action_expert(actions, timestep, context, states, progress,
                                         context_mask if scale != 1.0 else None)
         if scale == 1.0:

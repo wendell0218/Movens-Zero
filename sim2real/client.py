@@ -54,6 +54,10 @@ def main():
         if getattr(args, mode) is not None and mode != args.modality:
             p.error(f"--{mode} requires --modality {mode}")
     import numpy, pandas, websocket, zmq
+    try:
+        from motion_bridge import REMOTE_CAMERA_TRANSPORT
+    except ValueError as exc:
+        p.error(str(exc))
     from controller import wait_movens_server
 
     mode = dict(
@@ -63,7 +67,8 @@ def main():
         from probe import run_probe
 
         return run_probe(
-            args.host, args.port, args.modality, args.text, media, args.seconds or 6.0
+            args.host, args.port, args.modality, args.text, media, args.seconds or 6.0,
+            camera_transport=REMOTE_CAMERA_TRANSPORT,
         )
     wait_movens_server(args.host, args.port, 10.0, mode)
     if args.check_only:
@@ -84,7 +89,7 @@ def main():
             if not (wbc / name).is_file():
                 raise FileNotFoundError(wbc / name)
         ffmpeg = os.environ.get("MOVENS_FFMPEG_BIN") or "ffmpeg"
-        if args.modality == "camera" and shutil.which(ffmpeg) is None:
+        if args.modality == "camera" and REMOTE_CAMERA_TRANSPORT == "mpegts" and shutil.which(ffmpeg) is None:
             raise FileNotFoundError(ffmpeg)
         print("CLIENT_PREFLIGHT_OK: no DDS initialization, no WBC, no motor commands")
         return 0
@@ -108,8 +113,6 @@ def main():
         "127.0.0.1",
         "--wbc-zmq-connect-host",
         "127.0.0.1",
-        "--wbc-zmq-mode",
-        "latest" if args.modality == "camera" else "queue",
         "--log-dir",
         "/tmp/movens_real_logs",
     ]

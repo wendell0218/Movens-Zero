@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 import websocket
+from motion_bridge import REMOTE_CAMERA_TRANSPORT
 
 CTRL_HZ = 50
 PROMPT = ""
@@ -226,7 +227,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--wbc-zmq-mode",
         choices=("auto", "queue", "latest"),
-        default=os.environ.get("WBC_ZMQ_MODE", "auto"),
+        default=os.environ.get("WBC_ZMQ_MODE") or "auto",
     )
     parser.add_argument(
         "--first-pose-timeout",
@@ -787,10 +788,10 @@ def read_key(timeout: float = 0.2) -> str | None:
 
 
 def resolve_wbc_zmq_mode(visual_input_mode: str, requested_mode: str) -> str:
+    if os.environ.get("WBC_ZMQ_CONFLATE") == "1":
+        return "latest"
     if requested_mode != "auto":
         return requested_mode
-    if visual_input_mode == "remote_camera_stream":
-        return "latest"
     return "queue"
 
 
@@ -807,6 +808,8 @@ def main() -> int:
         )
     if int(args.prewarm_video_cache) not in (0, 1):
         raise ValueError("--prewarm-video-cache must be 0 or 1")
+    if args.wbc_zmq_mode not in ("auto", "queue", "latest"):
+        raise ValueError(f"WBC_ZMQ_MODE must be auto, queue or latest, got {args.wbc_zmq_mode!r}")
     if (
         args.live_state_max_age <= 0.0
         or args.first_pose_timeout <= 0.0
@@ -823,14 +826,15 @@ def main() -> int:
             raise ValueError("remote camera port must be in 1..65535")
         if args.remote_camera_warmup_timeout <= 0.0:
             raise ValueError("remote camera warmup timeout must be positive")
-        ffmpeg_path = shutil.which(os.environ.get("MOVENS_FFMPEG_BIN") or "ffmpeg")
-        if ffmpeg_path is None:
-            raise FileNotFoundError(
-                "remote_camera_stream requires FFmpeg; set MOVENS_FFMPEG_BIN"
-            )
         camera_bridge_env = os.environ.copy()
-        camera_bridge_env["MOVENS_FFMPEG_BIN"] = os.path.abspath(ffmpeg_path)
         camera_bridge_env["PREWARM_VIDEO_CACHE"] = "0"
+        if REMOTE_CAMERA_TRANSPORT == "mpegts":
+            ffmpeg_path = shutil.which(os.environ.get("MOVENS_FFMPEG_BIN") or "ffmpeg")
+            if ffmpeg_path is None:
+                raise FileNotFoundError(
+                    "remote_camera_stream requires FFmpeg; set MOVENS_FFMPEG_BIN"
+                )
+            camera_bridge_env["MOVENS_FFMPEG_BIN"] = os.path.abspath(ffmpeg_path)
     print("[Movens] Deployment initializes now; press s to start standing.", flush=True)
     video_entries = [] if args.interactive_task_menu else build_input_entries(args)
     video_index = 0

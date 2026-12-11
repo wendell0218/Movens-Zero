@@ -23,7 +23,7 @@
 
 </div>
 
-Movens-Zero generates Unitree G1 whole-body motion from text, music, speech, and video. It also supports **real-time video teleoperation**: the robot follows a person filmed by a webcam, with each motion chunk generated from the latest camera frames. The **latency is about 600 ms**, depending on network conditions. See the [setup and operation instructions](https://github.com/wendell0218/Movens-Zero/tree/main/sim2real#6-real-time-video-teleoperation).
+Movens-Zero generates Unitree G1 whole-body motion from text, music, speech, and video. It also supports **real-time video teleoperation**: the robot follows a person filmed by a webcam, with each motion chunk generated from the latest camera frames. The **latency is about 300 ms**, depending on network conditions. See the [setup and operation instructions](https://github.com/wendell0218/Movens-Zero/tree/main/sim2real#6-real-time-video-teleoperation).
 
 <div align="center">
 <table>

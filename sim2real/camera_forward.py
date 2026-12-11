@@ -50,7 +50,7 @@ def main() -> int:
     try:
         with sock:
             while True:
-                chunk = sys.stdin.buffer.read(max(1, int(args.buffer_size)))
+                chunk = sys.stdin.buffer.read1(max(1, int(args.buffer_size)))
                 if not chunk:
                     break
                 sock.sendall(chunk)

@@ -15,6 +15,7 @@ from motion_transport import (
 from motion_bridge import (
     validate_action_chunk,
     validate_absolute_state_chunk,
+    clip_joint_limits,
     parse_args as bridge_args,
 )
 
@@ -164,6 +165,33 @@ class ContractTests(unittest.TestCase):
         fast[1, 0] = 0.2
         with self.assertRaises(ValueError):
             validate_absolute_state_chunk(fast, self.state[:29], True, args)
+
+    def test_joint_limit_clip(self):
+        args = argparse.Namespace(
+            joint_limit_margin_rad=0.0,
+            max_first_joint_jump_rad=0.35,
+            max_reference_joint_velocity=0.0,
+            min_reference_root_height=0.2,
+            max_reference_root_height=1.5,
+        )
+        arr = np.repeat(self.state[None], 30, axis=0)
+        arr[:, 8] = np.linspace(0.0, 0.535, 30)
+        arr[:, 9] = np.linspace(0.0, -0.2, 30)
+        with self.assertRaises(ValueError):
+            validate_absolute_state_chunk(arr.copy(), arr[0, :29], False, args)
+        clipped = arr.copy()
+        clip_joint_limits(clipped, 1420)
+        validate_absolute_state_chunk(clipped, arr[0, :29], False, args)
+        self.assertAlmostEqual(float(clipped[:, 8].max()), 0.52, places=5)
+        self.assertAlmostEqual(float(clipped[:, 9].min()), -0.087, places=3)
+        inside = np.ones(arr.shape, dtype=bool)
+        inside[:, 8] = arr[:, 8] <= 0.52
+        inside[:, 9] = arr[:, 9] >= clipped[:, 9].min()
+        np.testing.assert_array_equal(clipped[inside], arr[inside])
+        same = arr.copy()
+        same[:, 8:10] = 0.0
+        clip_joint_limits(same, 0)
+        np.testing.assert_array_equal(same[:, :8], arr[:, :8])
 
     def test_mechanical_velocity_bound_is_always_active(self):
         args = argparse.Namespace(

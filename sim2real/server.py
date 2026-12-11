@@ -99,9 +99,42 @@ class CameraClips:
         self.limit = limit
         self.received = {}
         self.decoded = {}
+        self.frames = {}
+        self.used = None
+        self.failure = ""
 
     def keep(self, packet):
         condition = packet.get("condition") if isinstance(packet, dict) else None
+        if isinstance(condition, dict) and condition.get("camera_stream_codec") == "jpeg":
+            from PIL import Image
+
+            now = time.monotonic()
+            try:
+                shape = [int(x) for x in condition.get("camera_clip_shape", ())]
+                entries = condition.get("camera_frames") or []
+                if len(shape) != 4 or not 1 <= shape[0] <= 32 or min(shape[1:3]) < 1 or max(shape[1:3]) > 2048 or shape[3] != 3:
+                    raise ValueError("camera_clip_shape must be [1-32 frames, height, width, 3]")
+                if len(entries) > 64:
+                    raise ValueError("more than 64 frames in one message")
+                for entry in entries:
+                    raw = base64.b64decode(str(entry["jpeg_b64"]), validate=True)
+                    age = float(entry["age_ms"])
+                    if not raw or len(raw) > 4 * 1024 * 1024 or not np.isfinite(age):
+                        raise ValueError("frame needs a JPEG of at most 4 MiB and a finite age_ms")
+                    image = Image.open(io.BytesIO(raw), formats=["JPEG"])
+                    if max(image.size) > 4096:
+                        raise ValueError("JPEG frame is larger than 4096 pixels")
+                    image = image.convert("RGB").resize((shape[2], shape[1]), Image.BICUBIC)
+                    self.frames[int(entry["seq"])] = (now - max(age, 0.0) / 1000, np.asarray(image, dtype=np.uint8))
+                seq = int(condition.get("camera_latest_seq", -1))
+                age = float(condition.get("camera_latest_age_ms", 0.0))
+                if seq in self.frames and np.isfinite(age):
+                    self.frames[seq] = (min(self.frames[seq][0], now - max(age, 0.0) / 1000), self.frames[seq][1])
+                for seq in sorted(self.frames)[:-120]:
+                    del self.frames[seq]
+            except Exception as exc:
+                self.failure = f"Invalid camera stream frame: {exc}"
+            return
         if not isinstance(condition, dict) or "camera_clip_frames_b64" not in condition:
             return
         clip_id = str(condition.get("camera_clip_id", ""))
@@ -113,10 +146,43 @@ class CameraClips:
             del self.received[oldest]
             self.decoded.pop(oldest, None)
 
-    def media(self, condition):
+    def media(self, condition, stale_ok=False):
         fps = float(condition.get("video_sample_fps", 8.0))
         if not np.isfinite(fps) or fps <= 0:
             raise ValueError("Camera clip sample fps must be positive")
+        self.used = None
+        if condition.get("camera_stream_codec") == "jpeg":
+            shape = tuple(int(x) for x in condition.get("camera_clip_shape", ()))
+            if self.failure:
+                raise ValueError(self.failure)
+            if not self.frames or len(shape) != 4 or not 1 <= shape[0] <= 32:
+                raise ValueError("Camera stream frames were not received")
+            now = time.monotonic()
+            count, newest, oldest = shape[0], max(self.frames), min(self.frames)
+            captured = self.frames[newest][0]
+            recent = [seq for seq in self.frames if captured - self.frames[seq][0] <= 1.5]
+            span = captured - self.frames[min(recent)][0]
+            rate = 30.0
+            if len(recent) >= 3 and span >= 0.3:
+                rate = float(min(120.0, max(5.0, (newest - min(recent)) / span)))
+            need = round((count - 1) * rate / fps)
+            if newest - oldest < need - 2:
+                raise ValueError(f"Camera stream has too little history: frames {oldest}..{newest}, need {need + 1}")
+            age_ms = (now - captured) * 1000
+            limit = float(condition.get("camera_max_age_ms", 250.0))
+            if limit > 0 and not age_ms <= limit:
+                if stale_ok:
+                    return None
+                raise ValueError(
+                    f"remote camera frame is stale: newest frame age={age_ms:.0f}ms > {limit:.0f}ms (frames {oldest}..{newest})"
+                )
+            seqs = [newest - round((count - 1 - k) * rate / fps) for k in range(count)]
+            seqs = [seq if seq in self.frames else min(self.frames, key=lambda s: (abs(s - seq), -s)) for seq in seqs]
+            video = np.stack([self.frames[seq][1] for seq in seqs])
+            if video.shape != shape:
+                raise ValueError("Camera stream frames do not match camera_clip_shape")
+            self.used = dict(seqs=seqs, age_ms=float(age_ms), fps=rate)
+            return dict(video=video, sample_fps=fps)
         clip_id = str(condition.get("camera_clip_id", ""))
         if clip_id not in self.decoded:
             packed = self.received.get(clip_id)
@@ -148,6 +214,31 @@ def decode_camera_clip(condition):
     return frames
 
 
+def server_settings():
+    def number(name, default, low, high):
+        text = os.environ.get(name) or default
+        try:
+            value = float(text)
+        except ValueError:
+            value = float("nan")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be a number from {low} to {high}, got {text!r}")
+        return value
+
+    def switch(name):
+        text = os.environ.get(name) or "1"
+        if text not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1, got {text!r}")
+        return text == "1"
+
+    return dict(
+        infer_budget=number("MOVENS_INFER_BUDGET_SECONDS", "0.12", 0.08, 0.18),
+        emit_delay=number("MOVENS_EMIT_DELAY_SECONDS", "0.06", 0.0, 0.14),
+        batched_cfg=switch("MOVENS_BATCHED_CFG"),
+        startup_warmup=switch("MOVENS_STARTUP_WARMUP"),
+    )
+
+
 class TransportFixture:
     def infer(self, state, mode, prompt, media, frame, target, previous=None):
         return (np.repeat(np.asarray(state)[None], 30, axis=0), {})
@@ -165,6 +256,11 @@ def make_app(policy, checkpoint="", fixture=False):
 
     app = FastAPI(lifespan=lifespan)
     app.state.media_store = store
+    settings = server_settings()
+    budget = settings["infer_budget"]
+    app.state.infer_budget = budget
+    emit_delay = settings["emit_delay"]
+    app.state.emit_delay = emit_delay
     busy = False
     backend = "transport_fixture" if fixture else "checkpoint"
 
@@ -201,6 +297,12 @@ def make_app(policy, checkpoint="", fixture=False):
             return
         busy = True
         clips = CameraClips()
+        used_extra = lambda: clips.used and dict(
+            camera_used_seqs=clips.used["seqs"],
+            camera_used_age_ms=clips.used["age_ms"],
+            camera_stream_fps=clips.used["fps"],
+        )
+        extra = None
         receiver = None
         latest = None
         last_rx = time.monotonic()
@@ -231,6 +333,7 @@ def make_app(policy, checkpoint="", fixture=False):
             camera = cond.get("input_mode") == "remote_camera_stream"
             if camera:
                 media = clips.media(cond)
+                extra = used_extra()
             else:
                 media = await asyncio.to_thread(store.prepare, mode, cond)
             identity = (
@@ -267,7 +370,7 @@ def make_app(policy, checkpoint="", fixture=False):
                 return
             previous, last_absolute = (first_previous, first)
             await ws.send_text(
-                encode(response(first, 0, first_latency, checkpoint, backend))
+                encode(response(first, 0, first_latency, checkpoint, backend, extra))
             )
             next_emit = time.monotonic() + 0.4
             frame = 20
@@ -285,6 +388,11 @@ def make_app(policy, checkpoint="", fixture=False):
                         cond.get("audio_sha256"),
                     ) != identity:
                         raise ValueError("Task changes require a new websocket session")
+                    try:
+                        late_allow = float(cond.get("reference_late_limit_ms") or 180.0)
+                    except (TypeError, ValueError, OverflowError):
+                        late_allow = 180.0
+                    late_allow = (min(2000.0, max(180.0, late_allow)) - 180.0) / 1000.0 if np.isfinite(late_allow) else 0.0
                     if ack == frame:
                         break
                     if ack > frame:
@@ -293,7 +401,7 @@ def make_app(policy, checkpoint="", fixture=False):
                         raise ValueError(
                             f"Out-of-order client acknowledgement {ack}, expected {frame}"
                         )
-                    if time.monotonic() > deadline:
+                    if time.monotonic() > deadline + late_allow:
                         raise TimeoutError(
                             "Client acknowledgement missed the RTC overlap deadline"
                         )
@@ -304,19 +412,34 @@ def make_app(policy, checkpoint="", fixture=False):
                         pass
                 if disconnected:
                     break
-                await asyncio.sleep(max(0, next_emit - 0.18 - time.monotonic()))
-                if time.monotonic() - last_rx > 0.2:
-                    raise TimeoutError("Stale websocket observation")
-                state, _, _, cond, _, ack = observation(latest)
-                if camera:
-                    media = clips.media(cond)
+                emit_at = next_emit + (min(emit_delay, 0.02 * (frame // 20)) if camera else 0.0)
+                await asyncio.sleep(max(0, emit_at - budget - time.monotonic()))
+                while True:
+                    state, _, _, cond, _, ack = observation(latest)
+                    waiting = late_allow > 0 and not disconnected and time.monotonic() <= deadline + late_allow
+                    if time.monotonic() - last_rx > 0.2:
+                        if not waiting:
+                            raise TimeoutError("Stale websocket observation")
+                    elif not camera:
+                        break
+                    else:
+                        media = clips.media(cond, waiting)
+                        if media is not None:
+                            extra = used_extra()
+                            break
+                    updated.clear()
+                    try:
+                        await asyncio.wait_for(updated.wait(), timeout=0.02)
+                    except asyncio.TimeoutError:
+                        pass
                 tick = time.monotonic()
                 absolute, next_previous = await asyncio.to_thread(
                     policy.infer, state, mode, prompt, media, frame, target, previous
                 )
                 elapsed = time.monotonic() - tick
                 if not fixture and (
-                    elapsed > 0.18 or time.monotonic() > next_emit + 0.18
+                    (elapsed > 0.18 and late_allow <= 0)
+                    or time.monotonic() > next_emit + 0.18 + late_allow
                 ):
                     raise TimeoutError(
                         f"RTC deadline exceeded: inference={elapsed:.6f}s"
@@ -327,11 +450,11 @@ def make_app(policy, checkpoint="", fixture=False):
                     raise ValueError(
                         "Rebased RTC absolute-pose overlap is discontinuous"
                     )
-                await asyncio.sleep(max(0, next_emit - time.monotonic()))
+                await asyncio.sleep(max(0, emit_at - time.monotonic()))
                 if disconnected:
                     break
                 await ws.send_text(
-                    encode(response(absolute, frame, elapsed, checkpoint, backend))
+                    encode(response(absolute, frame, elapsed, checkpoint, backend, extra))
                 )
                 previous, last_absolute = (next_previous, absolute)
                 frame += 20
@@ -372,6 +495,7 @@ def main():
         help="Synthetic transport diagnostic; rejected by the robot launcher",
     )
     args = parser.parse_args()
+    settings = server_settings()
     if args.transport_test:
         if args.port == 8014:
             parser.error(
@@ -387,7 +511,17 @@ def main():
         )
         if args.check_only:
             return
-        app = make_app(Root40Policy(verified), verified["sha256"])
+        policy = Root40Policy(verified, batched_cfg=settings["batched_cfg"])
+        if settings["startup_warmup"]:
+            print("[server] warmup seconds: " + ", ".join(f"{x:.3f}" for x in policy.warmup()), flush=True)
+        app = make_app(policy, verified["sha256"])
+        print(
+            f"[server] infer_budget={app.state.infer_budget:.3f}s"
+            f" emit_delay={app.state.emit_delay:.3f}s"
+            f" batched_cfg={int(settings['batched_cfg'])}"
+            f" startup_warmup={int(settings['startup_warmup'])}",
+            flush=True,
+        )
     uvicorn.run(
         app,
         host=args.host,

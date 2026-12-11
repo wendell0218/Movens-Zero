@@ -52,7 +52,7 @@ def checkpoint_preflight(project=PROJECT, weight=None, expected_sha256=None):
 
 
 class Root40Policy:
-    def __init__(self, verified, device="cuda:0"):
+    def __init__(self, verified, device="cuda:0", batched_cfg=False):
         import torch
         from movens_zero.model import MovensZeroModel
         from movens_zero.normalization import MotionNormalizer
@@ -72,8 +72,22 @@ class Root40Policy:
             torch_dtype=torch.bfloat16,
             attn_implementation=os.environ.get("MOVENS_ATTENTION", "sdpa"))
         self.model.requires_grad_(False)
+        self.model.batched_cfg = batched_cfg
         self.sound = None
         self.video_cache = {}
+
+    def warmup(self, rounds=3):
+        import time
+
+        state = np.load(PROJECT / "assets/standard_standing.npy").astype(np.float32)
+        media = dict(video=np.zeros((5, 194, 258, 3), dtype=np.uint8), sample_fps=8.0)
+        seconds, previous = [], None
+        for index in range(rounds):
+            tick = time.monotonic()
+            absolute, previous = self.infer(state, "video", "", media, 20 * index, 300, previous)
+            seconds.append(time.monotonic() - tick)
+            state = absolute[19]
+        return seconds
 
     def infer(self, state, mode, prompt, media, frame, target, previous=None, seed=0):
         from movens_zero.media import decode_video_segment, sound_segment

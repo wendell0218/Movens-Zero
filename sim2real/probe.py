@@ -12,6 +12,12 @@ import numpy as np
 import websocket
 from protocol import PROTOCOL, encode, decode
 
+BLACK_JPEG_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9"
+    "PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/wAALCAAIAAgBAREA/8QAFAAB"
+    "AAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP3//2Q=="
+)
+
 
 def run_probe(
     host,
@@ -21,6 +27,7 @@ def run_probe(
     media=None,
     seconds=6.0,
     allow_fixture=False,
+    camera_transport="jpeg",
 ):
     with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=5) as r:
         health = json.load(r)
@@ -72,7 +79,14 @@ def run_probe(
         progress_target_frames=max(61, round(seconds * 50)),
         client_frame=0,
     )
-    if mode == "camera":
+    if mode == "camera" and camera_transport == "jpeg":
+        condition.update(
+            camera_stream_codec="jpeg",
+            camera_clip_shape=[5, 194, 258, 3],
+            camera_frames=[dict(seq=seq, age_ms=0.0, jpeg_b64=BLACK_JPEG_B64) for seq in range(16)],
+            camera_max_age_ms=0.0,
+        )
+    elif mode == "camera":
         buffer = io.BytesIO()
         np.save(buffer, np.zeros((5, 194, 258, 3), dtype=np.uint8), allow_pickle=False)
         condition.update(
@@ -150,7 +164,8 @@ def run_probe(
                 flush=True,
             )
         print(
-            f"PROBE_OK mode={mode} chunks=2 elapsed={time.monotonic() - start:.3f}s DDS=NOT_STARTED WBC=NOT_STARTED"
+            f"PROBE_OK mode={mode}" + (f" camera_transport={camera_transport}" if mode == "camera" else "")
+            + f" chunks=2 elapsed={time.monotonic() - start:.3f}s DDS=NOT_STARTED WBC=NOT_STARTED"
         )
     finally:
         ws.close()
@@ -168,6 +183,7 @@ if __name__ == "__main__":
         default="text",
     )
     p.add_argument("--media", type=Path)
+    p.add_argument("--camera-transport", choices=["jpeg", "mpegts"], default="jpeg")
     a = p.parse_args()
     raise SystemExit(
         run_probe(
@@ -176,5 +192,6 @@ if __name__ == "__main__":
             a.modality,
             media=a.media,
             allow_fixture=a.allow_transport_fixture,
+            camera_transport=a.camera_transport,
         )
     )

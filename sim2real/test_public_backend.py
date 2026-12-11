@@ -11,6 +11,31 @@ from movens_zero.root40 import build_root40_action, choose_heading_anchor
 
 
 class BackendTests(unittest.TestCase):
+    def test_batched_cfg_matches_two_passes(self):
+        from types import SimpleNamespace
+        from movens_zero.model import MovensZeroModel
+
+        self.assertFalse(MovensZeroModel.batched_cfg)
+        generator = torch.Generator().manual_seed(0)
+        weight = torch.randn(8, 8, generator=generator)
+
+        def expert(actions, timestep, context, states, progress, mask):
+            gate = torch.zeros(len(actions), 1, 1) if mask is None else mask.float().mean(1).view(-1, 1, 1)
+            return torch.tanh(actions @ weight + gate * context.mean(1, keepdim=True) + states[:, None] + progress[..., None]) * timestep.view(-1, 1, 1)
+
+        inputs = dict(
+            actions=torch.randn(1, 30, 8, generator=generator), timestep=torch.tensor([0.3]),
+            context=torch.randn(1, 5, 8, generator=generator), states=torch.randn(1, 8, generator=generator),
+            progress=torch.rand(1, 30, generator=generator), context_mask=torch.ones(1, 5),
+        )
+        results = []
+        for batched in (False, True):
+            model = SimpleNamespace(action_expert=expert, batched_cfg=batched)
+            results.append(MovensZeroModel._guided_velocity(model, scale=2.5, interval=None, noise_level=0.5, **inputs))
+        torch.testing.assert_close(results[0], results[1])
+        unguided = MovensZeroModel._guided_velocity(SimpleNamespace(action_expert=expert, batched_cfg=True), scale=1.0, interval=None, noise_level=0.5, **inputs)
+        self.assertFalse(torch.allclose(unguided, results[0]))
+
     def test_large_live_state_correction_does_not_clip_the_clean_prefix(self):
         initial = np.zeros((1, 36), dtype=np.float32)
         initial[0, 31:33] = (0.78, 1)

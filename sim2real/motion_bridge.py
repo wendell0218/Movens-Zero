@@ -32,7 +32,29 @@ from motion_transport import (
 
 WIRE_ACTION_DIM = 36
 WBC_PREVIEW_LOOKAHEAD_FRAMES = 46
-WBC_PREVIEW_MARGIN_FRAMES = 4
+
+
+def bridge_env_settings():
+    margin = os.environ.get("MOVENS_PREVIEW_MARGIN_FRAMES") or "10"
+    clip = os.environ.get("MOVENS_JOINT_LIMIT_CLIP") or "1"
+    late = os.environ.get("MOVENS_MAX_REFERENCE_LATE_MS") or "1000"
+    transport = os.environ.get("REMOTE_CAMERA_TRANSPORT") or "jpeg"
+    if margin not in [str(n) for n in range(4, 11)]:
+        raise ValueError(f"MOVENS_PREVIEW_MARGIN_FRAMES must be an integer from 4 to 10, got {margin!r}")
+    if clip not in ("0", "1"):
+        raise ValueError(f"MOVENS_JOINT_LIMIT_CLIP must be 0 or 1, got {clip!r}")
+    try:
+        late_ms = float(late)
+    except ValueError:
+        late_ms = math.nan
+    if not 180.0 <= late_ms <= 2000.0:
+        raise ValueError(f"MOVENS_MAX_REFERENCE_LATE_MS must be a number from 180 to 2000, got {late!r}")
+    if transport not in ("jpeg", "mpegts"):
+        raise ValueError(f"REMOTE_CAMERA_TRANSPORT must be jpeg or mpegts, got {transport!r}")
+    return int(margin), clip == "1", late_ms, transport
+
+
+WBC_PREVIEW_MARGIN_FRAMES, JOINT_LIMIT_CLIP, _, REMOTE_CAMERA_TRANSPORT = bridge_env_settings()
 DEFAULT_GENERATED_JOINT_POS_CSV = (
     Path(__file__).resolve().parent / "logs/generated_joint_pos_real.csv"
 )
@@ -173,6 +195,7 @@ G1_MECHANICAL_VELOCITY_LIMIT = np.asarray(
 
 
 def parse_args() -> argparse.Namespace:
+    _, _, env_late_ms, env_transport = bridge_env_settings()
     parser = argparse.ArgumentParser()
     parser.add_argument("--movens-host", default="localhost")
     parser.add_argument("--movens-port", type=int, default=8014)
@@ -263,6 +286,11 @@ def parse_args() -> argparse.Namespace:
         default=float(os.environ.get("REMOTE_CAMERA_MAX_AGE_MS", "250")),
     )
     parser.add_argument(
+        "--remote-camera-transport",
+        default=env_transport,
+        choices=("mpegts", "jpeg"),
+    )
+    parser.add_argument(
         "--inline-video-bytes",
         action="store_true",
         default=os.environ.get("INLINE_VIDEO_BYTES", "0") == "1",
@@ -307,6 +335,11 @@ def parse_args() -> argparse.Namespace:
         "--action-idle-timeout-seconds",
         type=float,
         default=float(os.environ.get("MOVENS_ACTION_IDLE_TIMEOUT", "10.0")),
+    )
+    parser.add_argument(
+        "--max-reference-late-ms",
+        type=float,
+        default=env_late_ms,
     )
     parser.add_argument(
         "--joint-limit-margin-rad",
@@ -548,6 +581,19 @@ def validate_and_record_chunk(
         raise
 
 
+def clip_joint_limits(state_chunk: np.ndarray, frame_idx: int) -> None:
+    joint_pos = state_chunk[:, :29]
+    excess = np.maximum(G1_JOINT_LOWER - joint_pos, joint_pos - G1_JOINT_UPPER).max(axis=0)
+    if float(excess.max()) <= 0.0:
+        return
+    worst = int(excess.argmax())
+    print(
+        f"[bridge-real] clipped to URDF limit: frames={frame_idx}..{frame_idx + len(state_chunk) - 1} joint={worst}({G1_JOINT_NAMES[worst]}) max_excess={float(excess[worst]):.4f}rad joints_over={int((excess > 0.0).sum())}",
+        flush=True,
+    )
+    state_chunk[:, :29] = np.clip(joint_pos, G1_JOINT_LOWER + 1e-6, G1_JOINT_UPPER - 1e-6)
+
+
 def validate_absolute_state_chunk(
     state_chunk: np.ndarray,
     prev_joint: np.ndarray,
@@ -677,6 +723,15 @@ def read_exact(stream, size: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def check_camera_stream_head(transport: str, head: bytes) -> None:
+    found = "jpeg" if head.startswith(b"\xff\xd8") else "mpegts" if head.startswith(b"\x47") else "unknown"
+    if found != transport:
+        raise ValueError(
+            f"camera stream looks like {found} (first bytes {head.hex()}) but REMOTE_CAMERA_TRANSPORT={transport}; "
+            "set CAMERA_TRANSPORT on the streaming computer and REMOTE_CAMERA_TRANSPORT on the G1 to the same value"
+        )
+
+
 class RemoteCameraStreamClipProvider:
     def __init__(self, args: argparse.Namespace) -> None:
         self.remote_host = str(args.remote_camera_host)
@@ -769,7 +824,7 @@ class RemoteCameraStreamClipProvider:
         self.remote_forward_thread.start()
 
     def _set_error(self, message: str) -> None:
-        self.error = message
+        self.error = self.error or message
         with self.lock:
             self.lock.notify_all()
 
@@ -823,11 +878,16 @@ class RemoteCameraStreamClipProvider:
                     continue
             if conn is None:
                 return
+            head = b""
             with conn:
                 while not self.stop_event.is_set():
                     chunk = conn.recv(65536)
                     if not chunk:
                         break
+                    if len(head) < 2:
+                        head += chunk[: 2 - len(head)]
+                        if len(head) == 2:
+                            check_camera_stream_head("mpegts", head)
                     self.process.stdin.write(chunk)
             if not self.stop_event.is_set():
                 print("[camera-real] remote stream ended", flush=True)
@@ -908,6 +968,195 @@ class RemoteCameraStreamClipProvider:
                 pass
 
 
+class JpegFrameSplitter:
+
+    def __init__(self, max_frame_bytes: int = 4 * 1024 * 1024) -> None:
+        self.max_frame_bytes = int(max_frame_bytes)
+        self.buffer = bytearray()
+        self.pos = 0
+        self.in_scan = False
+
+    def feed(self, data: bytes) -> list[bytes]:
+        buf = self.buffer
+        buf += data
+        frames = []
+        while True:
+            if self.pos == 0:
+                start = buf.find(b"\xff\xd8")
+                if start < 0:
+                    del buf[: len(buf) - (1 if buf.endswith(b"\xff") else 0)]
+                    break
+                del buf[:start]
+                self.pos = 2
+                self.in_scan = False
+            if not self.in_scan:
+                if len(buf) < self.pos + 4:
+                    break
+                marker = buf[self.pos + 1]
+                length = int.from_bytes(buf[self.pos + 2 : self.pos + 4], "big")
+                if (
+                    buf[self.pos] != 0xFF
+                    or not 0xC0 <= marker <= 0xFE
+                    or 0xD0 <= marker <= 0xD9
+                    or length < 2
+                ):
+                    del buf[:2]
+                    self.pos = 0
+                    continue
+                self.pos += 2 + length
+                self.in_scan = marker == 0xDA
+                continue
+            end = buf.find(b"\xff\xd9", self.pos)
+            if end < 0:
+                self.pos = max(self.pos, len(buf) - 1)
+                break
+            if end + 2 > self.max_frame_bytes:
+                break
+            frames.append(bytes(buf[: end + 2]))
+            del buf[: end + 2]
+            self.pos = 0
+        if len(buf) > self.max_frame_bytes:
+            raise ValueError(f"JPEG frame is larger than {self.max_frame_bytes} bytes")
+        return frames
+
+
+class RemoteCameraJpegProvider:
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.remote_host = str(args.remote_camera_host)
+        self.remote_port = int(args.remote_camera_port)
+        self.source_label = (
+            f"remote_camera_stream:{self.remote_host}:{self.remote_port}"
+        )
+        self.sample_fps = float(args.video_sample_fps)
+        self.duration_sec = float(args.pose_chunk_frames) / float(
+            args.video_clip_motion_fps
+        )
+        self.clip_frames = max(1, int(math.ceil(self.duration_sec * self.sample_fps)))
+        self.out_w, self.out_h = scaled_video_size(
+            int(args.camera_width), int(args.camera_height), int(args.video_size_pixels)
+        )
+        self.frames: deque[tuple[int, float, bytes]] = deque(maxlen=120)
+        self.lock = threading.Condition()
+        self.stop_event = threading.Event()
+        self.listener: socket.socket | None = None
+        self.reader_thread: threading.Thread | None = None
+        self.seq = 0
+        self.error: str | None = None
+        self.max_age_sec = float(args.remote_camera_max_age_ms) / 1000.0
+        late_ms = float(getattr(args, "max_reference_late_ms", 180.0))
+        self.guard_sec = max(1.0, 4.0 * self.max_age_sec) + max(0.0, late_ms - 180.0) / 1000.0
+        self.stale_error: str | None = None
+
+    def start(self) -> None:
+        print(
+            f"[camera-real] starting source={self.source_label} transport=jpeg sample_fps={self.sample_fps} clip={self.duration_sec:.3f}s/{self.clip_frames}frames out={self.out_w}x{self.out_h}",
+            flush=True,
+        )
+        print(
+            f"[camera-real] stale check: max_age={self.max_age_sec * 1000.0:.0f}ms"
+            + (
+                f" (checked by the server at inference start; local guard {self.guard_sec * 1000.0:.0f}ms)"
+                if self.max_age_sec > 0.0
+                else " (disabled)"
+            ),
+            flush=True,
+        )
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind((self.remote_host, self.remote_port))
+        self.listener.listen(1)
+        self.listener.settimeout(0.2)
+        print(
+            f"[camera-real] waiting for remote stream on {self.remote_host}:{self.remote_port}",
+            flush=True,
+        )
+        self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self.reader_thread.start()
+
+    def _set_error(self, message: str) -> None:
+        self.error = message
+        with self.lock:
+            self.lock.notify_all()
+
+    def _reader_loop(self) -> None:
+        assert self.listener is not None
+        splitter = JpegFrameSplitter()
+        conn = None
+        head = b""
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    conn, addr = self.listener.accept()
+                    print(
+                        f"[camera-real] remote stream connected: {addr[0]}:{addr[1]}",
+                        flush=True,
+                    )
+                    break
+                except socket.timeout:
+                    continue
+            if conn is None:
+                return
+            with conn:
+                conn.settimeout(0.2)
+                while not self.stop_event.is_set():
+                    try:
+                        chunk = conn.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    if len(head) < 2:
+                        head += chunk[: 2 - len(head)]
+                        if len(head) == 2:
+                            check_camera_stream_head("jpeg", head)
+                    jpegs = splitter.feed(chunk)
+                    if jpegs:
+                        now = time.perf_counter()
+                        with self.lock:
+                            for jpeg in jpegs:
+                                self.seq += 1
+                                self.frames.append((self.seq, now, jpeg))
+                            self.lock.notify_all()
+            if not self.stop_event.is_set():
+                print("[camera-real] remote stream ended", flush=True)
+                self._set_error("remote camera stream ended")
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                self._set_error(f"remote camera stream failed: {exc}")
+
+    def wait_ready(self, timeout: float) -> None:
+        deadline = time.time() + float(timeout)
+        with self.lock:
+            while (
+                len(self.frames) < self.clip_frames
+                or self.frames[-1][1] - self.frames[0][1] < self.duration_sec
+            ):
+                if self.error:
+                    raise RuntimeError(self.error)
+                remaining = deadline - time.time()
+                if remaining <= 0.0:
+                    raise TimeoutError(
+                        f"remote camera warmup timed out: got {len(self.frames)} JPEG frames, need {self.clip_frames} spanning {self.duration_sec:.3f}s"
+                    )
+                self.lock.wait(timeout=min(0.1, remaining))
+            span = self.frames[-1][1] - self.frames[0][1]
+            print(
+                f"[camera-real] ready frames={len(self.frames)} span={span:.3f}s",
+                flush=True,
+            )
+
+    def close(self) -> None:
+        self.stop_event.set()
+        try:
+            if self.listener is not None:
+                self.listener.close()
+        except Exception:
+            pass
+        if self.reader_thread is not None:
+            self.reader_thread.join(timeout=0.5)
+
+
 def encode_camera_clip_frames(video: np.ndarray) -> str:
     buffer = BytesIO()
     np.save(buffer, np.asarray(video, dtype=np.uint8), allow_pickle=False)
@@ -917,12 +1166,70 @@ def encode_camera_clip_frames(video: np.ndarray) -> str:
 
 def build_remote_camera_condition(
     args: argparse.Namespace,
-    camera_provider: RemoteCameraStreamClipProvider | None,
+    camera_provider: RemoteCameraStreamClipProvider | RemoteCameraJpegProvider | None,
     frame_cursor: int,
     sent_clip_ids: set[str] | None,
 ) -> dict:
     if camera_provider is None:
         raise RuntimeError("remote camera provider is not initialized")
+    if isinstance(camera_provider, RemoteCameraJpegProvider):
+        with camera_provider.lock:
+            frames = list(camera_provider.frames)
+        now = time.perf_counter()
+        if not frames:
+            raise RuntimeError(
+                camera_provider.error or "remote camera has no frames yet"
+            )
+        latest_seq, latest_perf = frames[-1][0], frames[-1][1]
+        guard_sec = camera_provider.guard_sec
+        if camera_provider.max_age_sec > 0.0 and now - latest_perf > guard_sec:
+            camera_provider.stale_error = (
+                f"remote camera frame is stale: newest frame age={(now - latest_perf) * 1000.0:.0f}ms > {guard_sec * 1000.0:.0f}ms (frame {latest_seq}, cursor {int(frame_cursor)})"
+                + (f"; {camera_provider.error}" if camera_provider.error else "")
+            )
+            raise RuntimeError(camera_provider.stale_error)
+        duration_sec = float(args.pose_chunk_frames) / float(args.video_clip_motion_fps)
+        if sent_clip_ids:
+            last_sent = max(sent_clip_ids)
+            new_frames = [item for item in frames if item[0] > last_sent]
+        else:
+            new_frames = [
+                item for item in frames if now - item[1] <= duration_sec + 0.2
+            ]
+        new_frames = new_frames[-64:]
+        if new_frames and sent_clip_ids is not None:
+            sent_clip_ids.clear()
+            sent_clip_ids.add(new_frames[-1][0])
+        return {
+            "input_mode": "remote_camera_stream",
+            "camera_stream_codec": "jpeg",
+            "camera_frames": [
+                {
+                    "seq": int(seq),
+                    "age_ms": max(0.0, (now - perf) * 1000.0),
+                    "jpeg_b64": b64encode(jpeg).decode("ascii"),
+                }
+                for seq, perf, jpeg in new_frames
+            ],
+            "camera_latest_seq": int(latest_seq),
+            "camera_latest_age_ms": max(0.0, (now - latest_perf) * 1000.0),
+            "camera_max_age_ms": camera_provider.max_age_sec * 1000.0,
+            "camera_clip_shape": [
+                camera_provider.clip_frames,
+                camera_provider.out_h,
+                camera_provider.out_w,
+                3,
+            ],
+            "camera_clip_source": camera_provider.source_label,
+            "video_config_key": str(args.video_config_key),
+            "video_clip_start_sec": float(frame_cursor)
+            / float(args.video_clip_motion_fps),
+            "video_clip_duration_sec": duration_sec,
+            "video_sample_fps": float(args.video_sample_fps),
+            "video_size_pixels": int(args.video_size_pixels),
+            "video_decoder": "remote_camera_stream",
+            "video_clip_motion_fps": float(args.video_clip_motion_fps),
+        }
     clip_id, video, first_seq, last_seq, last_perf = camera_provider.get_clip(
         frame_cursor
     )
@@ -988,7 +1295,7 @@ def build_input_condition(
     inline_audio_payload: dict | None,
     include_inline_bytes: bool,
     sent_camera_clip_ids: set[str] | None = None,
-    camera_provider: RemoteCameraStreamClipProvider | None = None,
+    camera_provider: RemoteCameraStreamClipProvider | RemoteCameraJpegProvider | None = None,
 ) -> dict:
     mode = str(args.visual_input_mode)
     if mode == "remote_camera_stream":
@@ -1060,7 +1367,7 @@ def prewarm_video_cache(
     inline_video_payload: dict | None,
     audio_path: Path | None = None,
     inline_audio_payload: dict | None = None,
-    camera_provider: RemoteCameraStreamClipProvider | None = None,
+    camera_provider: RemoteCameraStreamClipProvider | RemoteCameraJpegProvider | None = None,
 ) -> bool:
     if not args.prewarm_video_cache:
         return False
@@ -1168,6 +1475,17 @@ def main() -> int:
         raise ValueError(
             f"--action-timeout must be greater than the 0.4s chunk period: period={chunk_period:.3f}s timeout={args.action_timeout:.3f}s coverage={chunk_coverage:.3f}s"
         )
+    if not 180.0 <= args.max_reference_late_ms <= 2000.0:
+        raise ValueError("--max-reference-late-ms must be between 180 and 2000")
+    if args.max_reference_late_ms > 180.0:
+        args.action_timeout = max(
+            float(args.action_timeout),
+            2.0 * chunk_period + args.max_reference_late_ms / 1000.0,
+        )
+    print(
+        f"[bridge-real] max_reference_late={args.max_reference_late_ms:.0f}ms action_timeout={args.action_timeout:.3f}s",
+        flush=True,
+    )
     if args.action_idle_timeout_seconds <= 0.0:
         raise ValueError("--action-idle-timeout-seconds must be positive")
     if args.max_reference_joint_velocity < 0.0:
@@ -1191,6 +1509,8 @@ def main() -> int:
             raise ValueError("remote camera port must be in 1..65535")
         if args.remote_camera_warmup_timeout <= 0.0:
             raise ValueError("remote camera warmup timeout must be positive")
+        if args.remote_camera_transport not in ("mpegts", "jpeg"):
+            raise ValueError("remote camera transport must be mpegts or jpeg")
     prompt_plan = (
         load_motion_prompt_plan(args.motion_plan_json, CTRL_HZ)
         if args.motion_plan_json
@@ -1299,7 +1619,11 @@ def main() -> int:
         )
     camera_provider = None
     if args.visual_input_mode == "remote_camera_stream":
-        camera_provider = RemoteCameraStreamClipProvider(args)
+        camera_provider = (
+            RemoteCameraJpegProvider(args)
+            if args.remote_camera_transport == "jpeg"
+            else RemoteCameraStreamClipProvider(args)
+        )
         try:
             camera_provider.start()
             camera_provider.wait_ready(args.remote_camera_warmup_timeout)
@@ -1385,6 +1709,7 @@ def main() -> int:
     completed_stream = False
     last_sent_end_frame = -1
     previous_actions = None
+    tick_late_max_ms = None
     try:
         wait_start_flag(args.start_flag_path, args.stop_flag_path)
         ws = websocket.create_connection(ws_url, timeout=30)
@@ -1404,6 +1729,7 @@ def main() -> int:
             obs_max_send_ms = 0.0
             obs_max_loop_ms = 0.0
             obs_max_late_ms = 0.0
+            obs_camera_sent = 0
             while not stop_event.is_set():
                 try:
                     loop_start_perf = time.perf_counter()
@@ -1441,9 +1767,14 @@ def main() -> int:
                         camera_provider,
                     )
                     input_condition["client_frame"] = active_video_frame_cursor
+                    if args.max_reference_late_ms > 180.0:
+                        input_condition["reference_late_limit_ms"] = float(args.max_reference_late_ms)
                     camera_diag = ""
                     if input_condition.get("camera_clip_capture_last_seq") is not None:
                         camera_diag = f" camera_seq={input_condition.get('camera_clip_capture_first_seq')}..{input_condition.get('camera_clip_capture_last_seq')} camera_age={float(input_condition.get('camera_clip_capture_age_ms', 0.0)):.1f}ms"
+                    if input_condition.get("camera_stream_codec") == "jpeg":
+                        obs_camera_sent += len(input_condition["camera_frames"])
+                        camera_diag = f" camera_seq={input_condition['camera_latest_seq']} camera_age={float(input_condition['camera_latest_age_ms']):.1f}ms camera_frames={len(input_condition['camera_frames'])} camera_sent={obs_camera_sent}"
                     payload = build_request_payload(
                         state,
                         active_prompt,
@@ -1488,6 +1819,7 @@ def main() -> int:
                     obs_max_send_ms = 0.0
                     obs_max_loop_ms = 0.0
                     obs_max_late_ms = 0.0
+                    obs_camera_sent = 0
                 if sleep_time > 0.0:
                     time.sleep(sleep_time)
                 else:
@@ -1568,6 +1900,7 @@ def main() -> int:
             total_plan_frames if total_plan_frames > 0 else max(0, target_frames)
         )
         tail_padding_sent = False
+        late_max_ms = 0.0
         while not stop_event.is_set():
             if flag_exists(args.stop_flag_path):
                 print("[bridge-real] stop flag received", flush=True)
@@ -1605,6 +1938,15 @@ def main() -> int:
                 ):
                     raise RuntimeError(
                         f"No initial action received from Movens server for {time.time() - last_action_time:.2f}s"
+                    )
+                if (
+                    args.max_reference_late_ms > 180.0
+                    and next_pose_send_perf is not None
+                    and (time.perf_counter() - next_pose_send_perf) * 1000.0
+                    > float(args.max_reference_late_ms)
+                ):
+                    raise RuntimeError(
+                        f"Reference publication missed its timeline: no action {(time.perf_counter() - next_pose_send_perf) * 1000.0:.1f}ms after the deadline > {float(args.max_reference_late_ms):.0f}ms"
                     )
                 if (
                     frame_idx > 0
@@ -1664,6 +2006,8 @@ def main() -> int:
                 state_chunk = actions_to_abs_states(
                     actions, decode_state, max_chunk_frames
                 )
+                if JOINT_LIMIT_CLIP:
+                    clip_joint_limits(state_chunk, frame_idx)
                 advance_frames = min(
                     int(args.pose_chunk_advance_frames),
                     int(state_chunk.shape[0]),
@@ -1725,9 +2069,16 @@ def main() -> int:
                 if next_pose_send_perf is not None
                 else 0.0
             )
-            if tick_late_ms > 180.0:
+            if tick_late_ms > float(args.max_reference_late_ms):
                 raise RuntimeError(
-                    f"Reference publication missed its timeline: {tick_late_ms:.1f}ms > 180ms"
+                    f"Reference publication missed its timeline: {tick_late_ms:.1f}ms > {float(args.max_reference_late_ms):.0f}ms"
+                )
+            tick_late_max_ms = max(tick_late_ms, tick_late_max_ms or 0.0)
+            if tick_late_ms > 180.0:
+                late_max_ms = max(late_max_ms, tick_late_ms)
+                print(
+                    f"[bridge-real] late reference published: frame={frame_idx} tick_late={tick_late_ms:.1f}ms limit={float(args.max_reference_late_ms):.0f}ms",
+                    flush=True,
                 )
             wbc.send_pose(
                 send_joint_pos,
@@ -1784,6 +2135,8 @@ def main() -> int:
             raise RuntimeError(camera_provider.stale_error)
         if completed_stream and tail_padding_sent:
             hold_seconds = max(0.0, float(args.tail_padding_hold_seconds))
+            if late_max_ms > 0.0 and hold_seconds > 0.0:
+                hold_seconds += late_max_ms / 1000.0
             print(
                 f"[bridge-real] tail padding: motion_end_frame={last_sent_end_frame} merged_into_final_chunk count={int(args.tail_padding_frames)} hold_seconds={hold_seconds:.2f}",
                 flush=True,
@@ -1819,6 +2172,8 @@ def main() -> int:
         if camera_provider is not None:
             camera_provider.close()
         wbc.close()
+        if tick_late_max_ms is not None:
+            print(f"[bridge-real] max tick_late={tick_late_max_ms:.1f}ms", flush=True)
         print(f"[bridge-real] completed_stream={completed_stream}", flush=True)
         print("[bridge-real] stopped", flush=True)
     return 0

@@ -51,7 +51,7 @@ conda activate movens-zero
 source sim2real/server.sh
 ```
 
-The server enforces a **180 ms inference deadline**. The selected model, GPU, and attention backend must meet that deadline; otherwise the run stops with an error.
+Each task starts with a preflight that requires inference within **180 ms** per chunk. The selected model, GPU, and attention backend must meet that limit; otherwise the run stops with an error. Later slow inferences delay chunks instead; see [Operations](../sim2real/OPERATIONS.md#model-and-timing).
 
 ## 4. Check and run
 

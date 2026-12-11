@@ -84,6 +84,20 @@ class ReleaseTests(unittest.TestCase):
 
         self.assertEqual(PROTOCOL, "movens-root40-v1")
 
+    def test_wbc_zmq_mode(self):
+        import os
+        from controller import resolve_wbc_zmq_mode
+
+        with patch.dict(os.environ, {"WBC_ZMQ_CONFLATE": ""}):
+            for mode in ("remote_camera_stream", "text", "video_clip"):
+                self.assertEqual(resolve_wbc_zmq_mode(mode, "auto"), "queue")
+            self.assertEqual(resolve_wbc_zmq_mode("remote_camera_stream", "latest"), "latest")
+            self.assertEqual(resolve_wbc_zmq_mode("text", "queue"), "queue")
+        with patch.dict(os.environ, {"WBC_ZMQ_CONFLATE": "1"}):
+            self.assertEqual(resolve_wbc_zmq_mode("text", "queue"), "latest")
+        code = [line for line in (ROOT / "client.py").read_text().splitlines() if not line.strip().startswith("#")]
+        self.assertFalse(any("--wbc-zmq-mode" in line for line in code))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

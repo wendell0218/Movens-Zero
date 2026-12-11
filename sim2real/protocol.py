@@ -71,7 +71,7 @@ def observation(packet):
     return (state, mode, prompt, condition, target, frame)
 
 
-def response(absolute, frame, elapsed, checkpoint, backend):
+def response(absolute, frame, elapsed, checkpoint, backend, extra=None):
     return dict(
         action=absolute,
         protocol_version=PROTOCOL,
@@ -90,4 +90,5 @@ def response(absolute, frame, elapsed, checkpoint, backend):
         inference_seconds=elapsed,
         checkpoint_sha256=checkpoint,
         backend=backend,
+        **(extra or {}),
     )
