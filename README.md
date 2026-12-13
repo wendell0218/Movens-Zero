@@ -8,6 +8,7 @@
 
 <p>
   <a href="https://movens-zero.github.io"><img src="https://img.shields.io/badge/Project-Page-2ea44f" alt="Project Page"></a>
+  <a href="https://movens-zero.github.io/live-demo"><img src="https://img.shields.io/badge/Live-Demo-087B68" alt="Live Demo"></a>
   <a href="https://movens-zero.github.io/explorer"><img src="https://img.shields.io/badge/Interactive-3D-007EC6" alt="Interactive 3D"></a>
   <a href="https://github.com/wendell0218/Movens-Zero"><img src="https://img.shields.io/badge/GitHub-Code-181717?logo=github&amp;logoColor=white" alt="GitHub Code"></a>
   <a href=""><img src="https://img.shields.io/badge/arXiv-Paper-b31b1b" alt="arXiv Paper"></a>
